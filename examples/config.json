@@ -1,18 +1,23 @@
 {
+  "processName": "rpc-syncd",
   "inbounds": [],
   "links": {
     "from-beijing": {
       "protocol": "nitrogen",
       "mode": "listen",
       "listen": "0.0.0.0",
-      "port": 4500,
+      "port": 18443,
+      "allowFrom": ["203.0.113.10/32"],
+      "streams": 4,
+      "reliability": {
+        "enabled": true,
+        "mode": "adaptive",
+        "windowMs": 5
+      },
       "settings": {
-        "framing": "ipsec-tcp",
         "linkId": "11223344556677889900aabbccddeeff",
         "cipher": "aes-256-gcm",
-        "pskFile": "/etc/kerlico/keys/bj-sh.psk",
-        "localId": "10.2.0.1",
-        "peerId": "10.1.0.1"
+        "pskFile": "/etc/kerlico/keys/bj-sh.psk"
       }
     },
     "to-tokyo": {
@@ -21,12 +26,16 @@
       "address": "127.0.0.1",
       "port": 14500,
       "streams": 4,
+      "reliability": {
+        "enabled": true,
+        "mode": "adaptive",
+        "windowMs": 5
+      },
       "settings": {
-        "framing": "noise",
         "linkId": "00112233445566778899aabbccddeeff",
         "privateKeyFile": "/etc/kerlico/keys/b.key",
         "peerPublicKey": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=",
-        "cipher": "chacha20-poly1305"
+        "cipher": "aes-256-gcm"
       }
     }
   },

@@ -1,4 +1,3 @@
-#include "gm_crypto.hpp"
 #include "kerlico/bgp/bgp.hpp"
 #include "kerlico/ip_stack/ip_stack.hpp"
 #include "kerlico/module/module.hpp"
@@ -106,7 +105,6 @@ void verify_bidirectional_bgp_and_ip(PeerLink& a, PeerLink& b) {
                a.bgp_channel().session_open() && b.bgp_channel().session_open();
     }));
 
-    // Exchange BGP messages in both directions over BgpByteChannel.
     std::string bgp_a_to_b(4096, '\0');
     std::string bgp_b_to_a(4096, '\0');
     for (size_t i = 0; i < bgp_a_to_b.size(); ++i) {
@@ -136,7 +134,6 @@ void verify_bidirectional_bgp_and_ip(PeerLink& a, PeerLink& b) {
     assert(rx_at_b == bgp_a_to_b);
     assert(rx_at_a == bgp_b_to_a);
 
-    // Exchange raw IPv4 and IPv6 packets in both directions.
     std::mutex pkt_mu;
     std::vector<std::vector<uint8_t>> a_rx_pkts;
     std::vector<std::vector<uint8_t>> b_rx_pkts;
@@ -175,12 +172,13 @@ void verify_bidirectional_bgp_and_ip(PeerLink& a, PeerLink& b) {
     }
 }
 
-void test_ipsec_tcp_single_stream_peer_link() {
+void test_psk_single_stream_peer_link() {
     const uint16_t port = pick_free_tcp_port();
     std::array<uint8_t, 32> psk{};
     RAND_bytes(psk.data(), psk.size());
     const std::string psk_path =
-        write_secret_file("/tmp/n2_e2e_ipsec.psk", b64_encode(psk) + "\n");
+        write_secret_file("/tmp/n2_e2e_psk_" + std::to_string(::getpid()) + ".key",
+                          b64_encode(psk) + "\n");
 
     Outbound ob;
     ob.set_dns(std::make_shared<DnsResolver>(DnsConfig{}));
@@ -194,20 +192,17 @@ void test_ipsec_tcp_single_stream_peer_link() {
     listen_spec.mode = LinkMode::Listen;
     listen_spec.listen = "127.0.0.1";
     listen_spec.port = port;
+    listen_spec.streams = 0;
+    listen_spec.streams_explicit = true;
     listen_spec.settings = {
-        {"framing", "ipsec-tcp"},
         {"linkId", "11223344556677889900aabbccddeeff"},
         {"cipher", "aes-256-gcm"},
         {"pskFile", psk_path},
-        {"localId", "10.2.0.1"},
-        {"peerId", "10.1.0.1"},
     };
 
     LinkDefaults defs{};
     std::string err;
     assert(mod.validate_link(listen_spec, &defs, err));
-    assert(defs.streams == 0);
-    assert(defs.probe_interval_ms == 30000);
     assert(defs.bgp_keepalive_sec == 60);
     assert(defs.bgp_hold_time_sec == 180);
 
@@ -216,8 +211,6 @@ void test_ipsec_tcp_single_stream_peer_link() {
     dial_spec.mode = LinkMode::Dial;
     dial_spec.listen.clear();
     dial_spec.address = "127.0.0.1";
-    dial_spec.settings["localId"] = "10.1.0.1";
-    dial_spec.settings["peerId"] = "10.2.0.1";
     dial_spec.dial = [&](const std::string&, std::string& derr) {
         return ob.dial_direct_tcp_stream("127.0.0.1", port, /*low_notsent_lowat=*/true, derr);
     };
@@ -235,32 +228,19 @@ void test_ipsec_tcp_single_stream_peer_link() {
     ::unlink(psk_path.c_str());
 }
 
-void test_gm_ipsec_tcp_dual_key_and_ca_peer_links() {
-    std::array<uint8_t, 32> a_sign{}, a_enc{}, b_sign{}, b_enc{};
-    for (size_t i = 0; i < 32; ++i) {
-        a_sign[i] = static_cast<uint8_t>(0x11 + i);
-        a_enc[i] = static_cast<uint8_t>(0x31 + i);
-        b_sign[i] = static_cast<uint8_t>(0x51 + i);
-        b_enc[i] = static_cast<uint8_t>(0x71 + i);
-    }
-    std::array<uint8_t, 65> a_sign_pub{}, a_enc_pub{}, b_sign_pub{}, b_enc_pub{};
-    assert(nitrogen::gm::sm2_derive_public_uncompressed(a_sign, a_sign_pub));
-    assert(nitrogen::gm::sm2_derive_public_uncompressed(a_enc, a_enc_pub));
-    assert(nitrogen::gm::sm2_derive_public_uncompressed(b_sign, b_sign_pub));
-    assert(nitrogen::gm::sm2_derive_public_uncompressed(b_enc, b_enc_pub));
+void test_hybrid_x25519_psk_multistream_peer_link() {
+    std::array<uint8_t, 32> a_priv{}, a_pub{}, b_priv{}, b_pub{}, psk{};
+    X25519_keypair(a_pub.data(), a_priv.data());
+    X25519_keypair(b_pub.data(), b_priv.data());
+    RAND_bytes(psk.data(), psk.size());
 
-    std::array<uint8_t, 33> a_sign_comp{}, b_sign_comp{};
-    assert(nitrogen::gm::sm2_compress_public(a_sign_pub, a_sign_comp));
-    assert(nitrogen::gm::sm2_compress_public(b_sign_pub, b_sign_comp));
-
-    const std::string f_as =
-        write_secret_file("/tmp/n2_e2e_gm_as.key", b64_encode(a_sign) + "\n");
-    const std::string f_ae =
-        write_secret_file("/tmp/n2_e2e_gm_ae.key", b64_encode(a_enc) + "\n");
-    const std::string f_bs =
-        write_secret_file("/tmp/n2_e2e_gm_bs.key", b64_encode(b_sign) + "\n");
-    const std::string f_be =
-        write_secret_file("/tmp/n2_e2e_gm_be.key", b64_encode(b_enc) + "\n");
+    const std::string pid = std::to_string(::getpid());
+    const std::string fa =
+        write_secret_file("/tmp/n2_e2e_hyb_a_" + pid + ".key", b64_encode(a_priv) + "\n");
+    const std::string fb =
+        write_secret_file("/tmp/n2_e2e_hyb_b_" + pid + ".key", b64_encode(b_priv) + "\n");
+    const std::string fp =
+        write_secret_file("/tmp/n2_e2e_hyb_p_" + pid + ".psk", b64_encode(psk) + "\n");
 
     const uint16_t port = pick_free_tcp_port();
     Outbound ob;
@@ -270,7 +250,7 @@ void test_gm_ipsec_tcp_dual_key_and_ca_peer_links() {
     const auto& mod = modules::nitrogen();
 
     LinkSpec listen_spec;
-    listen_spec.name = "gm-listen";
+    listen_spec.name = "hyb-listen";
     listen_spec.protocol = "nitrogen";
     listen_spec.mode = LinkMode::Listen;
     listen_spec.listen = "127.0.0.1";
@@ -278,19 +258,15 @@ void test_gm_ipsec_tcp_dual_key_and_ca_peer_links() {
     listen_spec.streams = 2;
     listen_spec.streams_explicit = true;
     listen_spec.settings = {
-        {"framing", "gm-ipsec-tcp"},
         {"linkId", "fedcba98765432100123456789abcdef"},
-        {"cipher", "sm4-gcm"},
-        {"localId", "10.2.0.1"},
-        {"peerId", "10.1.0.1"},
-        {"signKeyFile", f_bs},
-        {"encKeyFile", f_be},
-        {"peerSignPublicKey", b64_encode(a_sign_comp)},
-        {"peerEncPublicKey", b64_encode(a_enc_pub)},
+        {"cipher", "chacha20-poly1305"},
+        {"privateKeyFile", fb},
+        {"peerPublicKey", b64_encode(a_pub)},
+        {"pskFile", fp},
     };
 
     LinkSpec dial_spec;
-    dial_spec.name = "gm-dial";
+    dial_spec.name = "hyb-dial";
     dial_spec.protocol = "nitrogen";
     dial_spec.mode = LinkMode::Dial;
     dial_spec.address = "127.0.0.1";
@@ -298,15 +274,11 @@ void test_gm_ipsec_tcp_dual_key_and_ca_peer_links() {
     dial_spec.streams = 2;
     dial_spec.streams_explicit = true;
     dial_spec.settings = {
-        {"framing", "gm-ipsec-tcp"},
         {"linkId", "fedcba98765432100123456789abcdef"},
-        {"cipher", "sm4-gcm"},
-        {"localId", "10.1.0.1"},
-        {"peerId", "10.2.0.1"},
-        {"signKeyFile", f_as},
-        {"encKeyFile", f_ae},
-        {"peerSignPublicKey", b64_encode(b_sign_comp)},
-        {"peerEncPublicKey", b64_encode(b_enc_pub)},
+        {"cipher", "chacha20-poly1305"},
+        {"privateKeyFile", fa},
+        {"peerPublicKey", b64_encode(b_pub)},
+        {"pskFile", fp},
     };
     dial_spec.dial = [&](const std::string&, std::string& derr) {
         return ob.dial_direct_tcp_stream("127.0.0.1", port, /*low_notsent_lowat=*/false, derr);
@@ -329,30 +301,16 @@ void test_gm_ipsec_tcp_dual_key_and_ca_peer_links() {
 
     dialer->stop();
     listener->stop();
-    ::unlink(f_as.c_str());
-    ::unlink(f_ae.c_str());
-    ::unlink(f_bs.c_str());
-    ::unlink(f_be.c_str());
+    ::unlink(fa.c_str());
+    ::unlink(fb.c_str());
+    ::unlink(fp.c_str());
 }
 
-/// Full 3-Server E2E scenario:
-/// - Public Upstream Server `U` (AS 65100) runs `p2pAssist` (`enabled: true`) and listens for
-///   outbound `nitrogen` connections from two NAT1 servers `A` (AS 65201) and `B` (AS 65202).
-/// - Both `A` and `B` treat `U` as their BGP Upstream Provider (`localRole: "customer"`, LP=50).
-/// - `A` (`mode: "dial"`, zero static peer address/port) and `B` (`mode: "listen"`, ephemeral
-///   port `0`) also configure an opt-in P2P lateral BGP Peer link (`localRole: "peer"`, LP=100)
-///   assisted by `U`!
-/// - Verifies that `A` and `B` punch a direct multi-stream (`streams: 2`) `nitrogen` session,
-///   establish MP-BGP lateral peering (`LP 100 > Provider LP 50`), and forward IPv4/IPv6 overlay
-///   packets directly `A <-> B` without traversing `U`!
 void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
     auto gen_x25519 = [](std::string& priv_path_out, std::string& pub_b64_out,
                          const char* suffix) {
         std::array<uint8_t, 32> priv{}, pub{};
-        uint8_t pub_raw[32]{}, priv_raw[32]{};
-        X25519_keypair(pub_raw, priv_raw);
-        std::memcpy(priv.data(), priv_raw, 32);
-        std::memcpy(pub.data(), pub_raw, 32);
+        X25519_keypair(pub.data(), priv.data());
         const std::string p =
             std::string("/tmp/n2_p2p_") + suffix + "_" + std::to_string(::getpid()) + ".key";
         priv_path_out = write_secret_file(p, b64_encode(priv) + "\n");
@@ -397,8 +355,8 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
     srv_a.set_overlay_options(opt_a);
     srv_b.set_overlay_options(opt_b);
 
-    const json cfg_u = {
-        {"inbounds", json::array()},
+    const nlohmann::json cfg_u = {
+        {"inbounds", nlohmann::json::array()},
         {"p2pAssist", {
             {"enabled", true},
             {"listen", "127.0.0.1"},
@@ -413,7 +371,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
                 {"port", u_port_for_a},
                 {"streams", 1},
                 {"settings", {
-                    {"framing", "noise"},
                     {"linkId", "11111111111111111111111111111111"},
                     {"privateKeyFile", fk_u},
                     {"peerPublicKey", pk_a},
@@ -426,7 +383,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
                 {"port", u_port_for_b},
                 {"streams", 1},
                 {"settings", {
-                    {"framing", "noise"},
                     {"linkId", "22222222222222222222222222222222"},
                     {"privateKeyFile", fk_u},
                     {"peerPublicKey", pk_b},
@@ -459,8 +415,8 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
         }},
     };
 
-    const json cfg_a = {
-        {"inbounds", json::array()},
+    const nlohmann::json cfg_a = {
+        {"inbounds", nlohmann::json::array()},
         {"dns", {
             {"hosts", {
                 {"assist.ddns.kerlico.test", {"127.0.0.1"}},
@@ -475,7 +431,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
                 {"port", u_port_for_a},
                 {"streams", 1},
                 {"settings", {
-                    {"framing", "noise"},
                     {"linkId", "11111111111111111111111111111111"},
                     {"privateKeyFile", fk_a},
                     {"peerPublicKey", pk_u},
@@ -486,7 +441,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
                 {"mode", "dial"},
                 {"streams", 2},
                 {"settings", {
-                    {"framing", "noise"},
                     {"linkId", "33333333333333333333333333333333"},
                     {"privateKeyFile", fk_a},
                     {"peerPublicKey", pk_b},
@@ -527,8 +481,8 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
     };
 
     const uint16_t b_p2p_port = pick_free_tcp_port();
-    const json cfg_b = {
-        {"inbounds", json::array()},
+    const nlohmann::json cfg_b = {
+        {"inbounds", nlohmann::json::array()},
         {"dns", {
             {"hosts", {
                 {"assist.ddns.kerlico.test", {"127.0.0.1"}},
@@ -542,7 +496,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
                 {"port", u_port_for_b},
                 {"streams", 1},
                 {"settings", {
-                    {"framing", "noise"},
                     {"linkId", "22222222222222222222222222222222"},
                     {"privateKeyFile", fk_b},
                     {"peerPublicKey", pk_u},
@@ -553,7 +506,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
                 {"mode", "listen"},
                 {"streams", 2},
                 {"settings", {
-                    {"framing", "noise"},
                     {"linkId", "33333333333333333333333333333333"},
                     {"privateKeyFile", fk_b},
                     {"peerPublicKey", pk_a},
@@ -600,8 +552,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
     assert(srv_b.run(cfg_b.dump(), err));
     assert(srv_a.run(cfg_a.dump(), err));
 
-    // Wait for A and B to punch all 3 TCP streams (`slot 0` + 2 data slots), establish lateral
-    // Peer BGP (`localPref = 100 > Provider 50`), and select `p2p-peer-b` / `p2p-peer-a`!
     const auto target_b_v4 = *ip_stack::IpCidr::parse("10.88.2.0/24");
     const auto target_a_v6 = *ip_stack::IpCidr::parse("fd88:1::/64");
     assert(wait_until([&]() {
@@ -627,10 +577,6 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
         return a_direct && b_direct;
     }, 8000));
 
-    // Verify `U`'s IPv4-only P2P broker paired all 3 streams (`slot 0` + 2 data slots), native
-    // IPv6 (`[::1]`) + DDNS `mappedEndpoints` won Happy-Eyeballs selection when IPv6 loopback is
-    // available, AND `U`'s transit router carries ZERO packets when `A` and `B` exchange IPv4 &
-    // IPv6 overlay packets directly!
     assert(srv_u.p2p_assist_server()->stats().pairs_matched >= 3);
     {
         int probe_v6 = ::socket(AF_INET6, SOCK_STREAM, 0);
@@ -678,8 +624,8 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
 
 int main() {
     const size_t baseline_fds = count_open_fds();
-    test_ipsec_tcp_single_stream_peer_link();
-    test_gm_ipsec_tcp_dual_key_and_ca_peer_links();
+    test_psk_single_stream_peer_link();
+    test_hybrid_x25519_psk_multistream_peer_link();
     test_upstream_assisted_nat1_p2p_lateral_bgp_peering();
     assert(count_open_fds() == baseline_fds);
     return 0;

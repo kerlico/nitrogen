@@ -11,12 +11,14 @@
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -33,10 +35,17 @@ constexpr int64_t kMsToNs = 1'000'000LL;
 constexpr int64_t kSecToNs = 1'000'000'000LL;
 constexpr int64_t kHandshakeDeadlineNs = 10LL * kSecToNs;
 constexpr int64_t kOpeningDeadlineNs = 10LL * kSecToNs;
-constexpr int64_t kIpsecMaintenanceIntervalNs = 250LL * kMsToNs;
 constexpr size_t kMaxSlotIpQueuePackets = 1024;
 constexpr size_t kMaxSlotIpQueueBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxControlQueueFrames = 512;
+constexpr size_t kMaxTxCoalesceRecords = 32;
+constexpr int64_t kSlotWriteCongestedNs = 2LL * kMsToNs;
+constexpr size_t kSlotQueueCongestedBytes = 64 * 1024;
+constexpr int64_t kEndpointCooldownNs = 1500LL * kMsToNs;
+constexpr int64_t kDefaultIdleProbeMinNs = 10LL * kSecToNs;
+constexpr int64_t kDefaultIdleProbeMaxNs = 30LL * kSecToNs;
+constexpr int64_t kActiveTelemetryMinNs = 8LL * kSecToNs;
+constexpr int64_t kActiveTelemetryMaxNs = 18LL * kSecToNs;
 
 int64_t now_ns() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -92,7 +101,16 @@ int64_t jitter_25pct_ns(int64_t base_ns) noexcept {
     return std::max<int64_t>(1, random_range_i64(base_ns - quarter, base_ns + quarter));
 }
 
-// Soft Noise time budget: 90% of `rekey_seconds` with ±10% jitter (`[81%, 99%]`),
+// Idle-silence liveness cadence: uses a wide `10..30 s` uniform random walk per slot
+// when `probeIntervalMs` is at its default, or ±25% around an explicit `probeIntervalMs`.
+int64_t compute_idle_probe_delay_ns(const ValidatedNitrogenConfig& cfg) noexcept {
+    if (cfg.probe_interval_explicit) {
+        return jitter_25pct_ns(int64_t(cfg.probe_interval_ms) * kMsToNs);
+    }
+    return random_range_i64(kDefaultIdleProbeMinNs, kDefaultIdleProbeMaxNs);
+}
+
+// Soft rekey time budget: 90% of `rekey_seconds` with ±10% jitter (`[81%, 99%]`),
 // strictly clamped below `hard_ns`.
 int64_t compute_soft_rekey_offset_ns(uint32_t rekey_seconds) noexcept {
     const int64_t hard_ns = int64_t(rekey_seconds) * kSecToNs;
@@ -356,6 +374,10 @@ int bind_and_listen_tcp(const std::string& listen_ip, uint16_t port, std::string
         int v6only = (listen_ip == "::") ? 0 : 1;
         (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
     }
+#ifdef TCP_DEFER_ACCEPT
+    int defer_sec = 5;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer_sec, sizeof(defer_sec));
+#endif
 
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
         ::listen(fd, 64) < 0 || !prepare_listener(fd)) {
@@ -364,6 +386,91 @@ int bind_and_listen_tcp(const std::string& listen_ip, uint16_t port, std::string
         return -1;
     }
     return fd;
+}
+
+bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
+    if (text.empty()) return false;
+    const auto slash = text.find('/');
+    const std::string addr_str(
+        (slash == std::string_view::npos) ? text : text.substr(0, slash));
+
+    uint8_t raw_bytes[16]{};
+    uint8_t fam = 0;
+    in_addr a4{};
+    in6_addr a6{};
+    if (::inet_pton(AF_INET, addr_str.c_str(), &a4) == 1) {
+        fam = 4;
+        std::memcpy(raw_bytes, &a4, 4);
+    } else if (::inet_pton(AF_INET6, addr_str.c_str(), &a6) == 1) {
+        fam = 6;
+        std::memcpy(raw_bytes, &a6, 16);
+    } else {
+        return false;
+    }
+
+    const uint32_t max_bits = (fam == 4) ? 32u : 128u;
+    uint32_t pfx = max_bits;
+    if (slash != std::string_view::npos) {
+        const std::string_view pfx_part = text.substr(slash + 1);
+        if (pfx_part.empty() || pfx_part.size() > 3) return false;
+        pfx = 0;
+        for (char c : pfx_part) {
+            if (c < '0' || c > '9') return false;
+            pfx = pfx * 10u + static_cast<uint32_t>(c - '0');
+        }
+        if (pfx > max_bits) return false;
+    }
+
+    out = AllowCidrRule{};
+    out.family = fam;
+    out.prefix = static_cast<uint8_t>(pfx);
+    const size_t total_bytes = (fam == 4) ? 4 : 16;
+    const size_t full_bytes = pfx / 8;
+    const uint32_t rem_bits = pfx % 8;
+    for (size_t i = 0; i < full_bytes; ++i) {
+        out.mask[i] = 0xFFu;
+        out.net[i] = raw_bytes[i];
+    }
+    if (full_bytes < total_bytes && rem_bits > 0) {
+        const uint8_t m = static_cast<uint8_t>(0xFFu << (8u - rem_bits));
+        out.mask[full_bytes] = m;
+        out.net[full_bytes] = static_cast<uint8_t>(raw_bytes[full_bytes] & m);
+    }
+    return true;
+}
+
+bool peer_socket_matches_allow_from(int fd,
+                                    const std::vector<AllowCidrRule>& allow_list) noexcept {
+    if (allow_list.empty()) return true;
+    sockaddr_storage ss{};
+    socklen_t slen = sizeof(ss);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) != 0) {
+        return false;
+    }
+    uint8_t peer_fam = 0;
+    uint8_t peer_bytes[16]{};
+    if (ss.ss_family == AF_INET) {
+        peer_fam = 4;
+        std::memcpy(peer_bytes, &reinterpret_cast<const sockaddr_in*>(&ss)->sin_addr, 4);
+    } else if (ss.ss_family == AF_INET6) {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(
+            &reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_addr);
+        static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (std::memcmp(b, kV4MappedPrefix, 12) == 0) {
+            peer_fam = 4;
+            std::memcpy(peer_bytes, b + 12, 4);
+        } else {
+            peer_fam = 6;
+            std::memcpy(peer_bytes, b, 16);
+        }
+    } else {
+        return false;
+    }
+
+    for (const auto& rule : allow_list) {
+        if (rule.matches(peer_fam, peer_bytes)) return true;
+    }
+    return false;
 }
 
 // Validates exact IPv4 or IPv6 packet framing and returns `0x40`, `0x60`, or `0` if invalid.
@@ -640,6 +747,11 @@ struct QueuedControlFrame {
     std::vector<uint8_t> body;
 };
 
+struct QueuedDataRecord {
+    uint8_t kind{0};
+    std::vector<uint8_t> body;
+};
+
 struct CandidateWatch {
     uint64_t id{0};
     std::weak_ptr<InboundStream> io;
@@ -650,20 +762,22 @@ struct CandidateWatch {
 struct SlotStream {
     uint8_t slot{0};
     uint64_t generation{0};
-    FramingKind framing{FramingKind::Noise};
     CarrierSharing sharing{CarrierSharing::Unknown};
+    std::string endpoint_name;
     std::shared_ptr<InboundStream> io;
-    std::unique_ptr<NoiseTransportSession> noise;
-    std::unique_ptr<IpsecTcpSession> ipsec;
+    std::unique_ptr<CarrierSession> carrier;
 
     int64_t activated_ns{0};
     int64_t soft_rekey_deadline_ns{0};
     int64_t hard_rekey_deadline_ns{0};
-    int64_t next_ipsec_maint_ns{0};
 
     // Liveness & RTT state (protected by link `mu_`).
     int64_t last_probe_check_rx_ns{0};
+    uint64_t last_probe_check_payload_tx{0};
     int64_t next_probe_due_ns{0};
+    int64_t idle_entered_ns{0};
+    int64_t next_telemetry_due_ns{0};
+    bool idle_cadence_active{false};
     bool probe_in_flight{false};
     uint64_t pending_probe_token{0};
     int64_t pending_probe_sent_ns{0};
@@ -673,22 +787,33 @@ struct SlotStream {
 
     std::atomic<bool> closed{false};
     std::atomic<bool> draining{false};
+    std::atomic<int64_t> active_write_since_ns{0};
+    std::atomic<size_t> atomic_queued_bytes{0};
+    std::atomic<uint64_t> payload_tx_records{0};
+    std::atomic<int64_t> last_payload_enqueue_ns{0};
 
     std::mutex tx_mu;
     std::condition_variable tx_cv;
     std::deque<QueuedControlFrame> ctrl_queue;
-    std::deque<std::vector<uint8_t>> ip_queue;
+    std::deque<QueuedDataRecord> ip_queue;
     size_t ip_queue_bytes{0};
     bool bgp_data_ready{false};
-    bool dpd_requested{false};
-    bool ipsec_maint_requested{false};
+
+    bool is_congested(int64_t now) const noexcept {
+        if (closed.load(std::memory_order_relaxed) ||
+            draining.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        if (atomic_queued_bytes.load(std::memory_order_relaxed) >= kSlotQueueCongestedBytes) {
+            return true;
+        }
+        const int64_t ws = active_write_since_ns.load(std::memory_order_relaxed);
+        return ws > 0 && (now - ws) >= kSlotWriteCongestedNs;
+    }
 
     int64_t last_rx_authenticated_ns() const noexcept {
-        if (framing == FramingKind::Noise && noise) {
-            return noise->last_rx_authenticated_ns();
-        }
-        if (ipsec) {
-            return ipsec->last_rx_authenticated_ns();
+        if (carrier) {
+            return carrier->last_rx_authenticated_ns();
         }
         return activated_ns;
     }
@@ -713,42 +838,51 @@ struct SlotStream {
     }
 
     void notify_bgp_tx() noexcept {
+        last_payload_enqueue_ns.store(now_ns(), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(tx_mu);
         if (closed.load(std::memory_order_relaxed)) return;
         bgp_data_ready = true;
         tx_cv.notify_one();
     }
 
-    void request_dpd_and_maint(bool want_dpd, bool want_maint) noexcept {
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed)) return;
-        if (want_dpd) dpd_requested = true;
-        if (want_maint) ipsec_maint_requested = true;
-        tx_cv.notify_one();
-    }
-
-    bool enqueue_ip(std::span<const uint8_t> pkt) {
+    bool enqueue_data_record(uint8_t kind, std::span<const uint8_t> body) {
         std::lock_guard<std::mutex> lock(tx_mu);
         if (closed.load(std::memory_order_relaxed) ||
             draining.load(std::memory_order_relaxed)) {
             return false;
         }
         if (ip_queue.size() >= kMaxSlotIpQueuePackets ||
-            ip_queue_bytes + pkt.size() > kMaxSlotIpQueueBytes) {
+            ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
             return false;
         }
-        ip_queue.emplace_back(pkt.begin(), pkt.end());
-        ip_queue_bytes += pkt.size();
+        QueuedDataRecord rec;
+        rec.kind = kind;
+        rec.body.assign(body.begin(), body.end());
+        ip_queue.push_back(std::move(rec));
+        ip_queue_bytes += body.size();
+        atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
+        last_payload_enqueue_ns.store(now_ns(), std::memory_order_relaxed);
         tx_cv.notify_one();
         return true;
     }
 
-    size_t discard_leftover_ip() noexcept {
+    bool enqueue_ip(std::span<const uint8_t> pkt) {
+        const uint8_t ip_kind =
+            (!pkt.empty() && static_cast<uint8_t>(pkt[0] >> 4) == 4) ? kRecordIpv4 : kRecordIpv6;
+        return enqueue_data_record(ip_kind, pkt);
+    }
+
+    std::deque<QueuedDataRecord> take_leftover_data_records() noexcept {
         std::lock_guard<std::mutex> lock(tx_mu);
-        const size_t dropped = ip_queue.size();
-        ip_queue.clear();
+        std::deque<QueuedDataRecord> out;
+        out.swap(ip_queue);
         ip_queue_bytes = 0;
-        return dropped;
+        atomic_queued_bytes.store(0, std::memory_order_relaxed);
+        return out;
+    }
+
+    size_t discard_leftover_ip() noexcept {
+        return take_leftover_data_records().size();
     }
 };
 
@@ -771,6 +905,23 @@ public:
         hash_k1_ = keys[1];
         bgp_tx_ring_.resize(kBgpTxRingCapacity, 0);
         bgp_rx_ring_.resize(kBgpRxQueueCapacity, 0);
+
+        LinkReliabilityConfig rx_rel_cfg = cfg_.reliability;
+        if (!rx_rel_cfg.enabled) {
+            rx_rel_cfg.window_ms = 5;
+            rx_rel_cfg.jitter_buffer_ms = 0;
+        }
+        rel_sender_ = std::make_unique<ReliabilitySender>(
+            cfg_.reliability,
+            [this](uint8_t kind, std::span<const uint8_t> body, uint32_t fh,
+                   uint8_t stripe_ord, bool prefer_diverse) {
+                return enqueue_reliable_record(kind, body, fh, stripe_ord, prefer_diverse);
+            });
+        rel_receiver_ = std::make_unique<ReliabilityReceiver>(
+            rx_rel_cfg, [this](std::span<const uint8_t> pkt) {
+                rx_packets_.fetch_add(1, std::memory_order_relaxed);
+                fire_packet_sink(pkt);
+            });
     }
 
     ~NitrogenPeerLink() override {
@@ -799,6 +950,9 @@ public:
             }
         }
 
+        if (rel_receiver_) rel_receiver_->start();
+        if (rel_sender_ && cfg_.reliability.enabled) rel_sender_->start();
+
         maint_thread_ = CompactThread([this]() { maintenance_loop(); });
         if (spec_.mode == LinkMode::Listen) {
             acceptor_thread_ = CompactThread([this]() { acceptor_loop(); });
@@ -813,38 +967,23 @@ public:
     bool send_ip_packet(std::span<const uint8_t> ip_packet, uint32_t flow_hash) override {
         if (stopped_.load(std::memory_order_acquire)) return false;
 
-        std::shared_ptr<SlotStream> target;
-        uint16_t cur_mtu = 0;
-        uint8_t cur_count = 0;
-        uint32_t usable_mask = 0;
+        bool use_rel_tx = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (!has_session_ || !metrics_.data_ready) return false;
-            cur_mtu = negotiated_mtu_;
-            cur_count = negotiated_count_;
-            if (validate_ip_packet(ip_packet, cur_mtu) == 0) return false;
-            if (cur_count == 0) {
-                if (slots_[0] && !slots_[0]->closed.load(std::memory_order_relaxed)) {
-                    target = slots_[0];
-                }
-            } else {
-                usable_mask = usable_data_slot_mask_locked();
-            }
+            if (validate_ip_packet(ip_packet, negotiated_mtu_) == 0) return false;
+            use_rel_tx = negotiated_reliability_ && cfg_.reliability.enabled;
         }
 
-        if (cur_count > 0) {
-            if (usable_mask == 0) return false;
+        if (use_rel_tx && rel_sender_) {
             const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
-            const uint8_t chosen = flow_cache_.pick_slot(sig, usable_mask);
-            if (chosen >= 1 && chosen <= kMaxDataSlots) {
-                std::lock_guard<std::mutex> lock(mu_);
-                if (has_session_ && chosen <= negotiated_count_ && slots_[chosen] &&
-                    !slots_[chosen]->closed.load(std::memory_order_relaxed)) {
-                    target = slots_[chosen];
-                }
-            }
+            const uint32_t sig32 = static_cast<uint32_t>(sig ^ (sig >> 32)) | 1u;
+            return rel_sender_->send_packet(ip_packet, sig32);
         }
 
+        const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
+        auto target = select_target_slot(sig, /*stripe_ordinal=*/0,
+                                         /*prefer_diverse_carrier=*/false);
         if (!target) return false;
         if (!target->enqueue_ip(ip_packet)) {
             tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -932,6 +1071,9 @@ public:
         }
 
         join_all_workers();
+
+        if (rel_sender_) rel_sender_->stop();
+        if (rel_receiver_) rel_receiver_->stop();
 
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -1179,13 +1321,333 @@ private:
         return mask;
     }
 
+    uint32_t uncongested_data_slot_mask_locked(int64_t now) const noexcept {
+        uint32_t mask = 0;
+        if (!has_session_ || negotiated_count_ == 0) return 0;
+        for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+            if (slots_[s] && !slots_[s]->is_congested(now)) {
+                mask |= (1u << s);
+            }
+        }
+        return mask;
+    }
+
+    bool compute_all_data_congested_locked(int64_t now) const noexcept {
+        if (!has_session_ || !metrics_.data_ready) return false;
+        if (negotiated_count_ == 0) {
+            return slots_[0] ? slots_[0]->is_congested(now) : true;
+        }
+        bool any_live = false;
+        for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+            if (slots_[s] && !slots_[s]->closed.load(std::memory_order_relaxed)) {
+                any_live = true;
+                if (!slots_[s]->is_congested(now)) {
+                    return false;
+                }
+            }
+        }
+        return any_live;
+    }
+
+    std::shared_ptr<SlotStream> select_target_slot(uint64_t flow_sig,
+                                                   uint8_t stripe_ordinal,
+                                                   bool prefer_diverse_carrier,
+                                                   uint64_t disjoint_group_key = 0) {
+        const int64_t now = now_ns();
+        uint8_t cur_count = 0;
+        uint32_t usable_mask = 0;
+        uint32_t uncongested_mask = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!has_session_ || !metrics_.data_ready) return nullptr;
+            cur_count = negotiated_count_;
+            if (cur_count == 0) {
+                return (slots_[0] && !slots_[0]->closed.load(std::memory_order_relaxed))
+                           ? slots_[0]
+                           : nullptr;
+            }
+            usable_mask = usable_data_slot_mask_locked();
+            uncongested_mask = uncongested_data_slot_mask_locked(now) & usable_mask;
+        }
+
+        if (usable_mask == 0) return nullptr;
+        const uint32_t primary_mask = (uncongested_mask != 0) ? uncongested_mask : usable_mask;
+        const uint8_t primary_idx = flow_cache_.pick_slot(flow_sig, primary_mask);
+        if (primary_idx < 1 || primary_idx > kMaxDataSlots) return nullptr;
+
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!has_session_ || primary_idx > negotiated_count_) return nullptr;
+
+        auto is_usable = [&](uint8_t idx) noexcept -> bool {
+            return idx >= 1 && idx <= negotiated_count_ && ((usable_mask & (1u << idx)) != 0) &&
+                   slots_[idx] && !slots_[idx]->closed.load(std::memory_order_relaxed);
+        };
+
+        // Per-FEC-group / per-1+1-pair slot disjointness: prevent multiple shards of the same
+        // group from colliding onto one slot even when `uncongested_mask` changes mid-group.
+        if (disjoint_group_key != 0 && negotiated_count_ >= 2 && std::popcount(usable_mask) >= 2) {
+            DisjointSlotGroup* tracker = nullptr;
+            for (auto& entry : disjoint_slot_groups_) {
+                if (entry.key == disjoint_group_key) {
+                    tracker = &entry;
+                    break;
+                }
+            }
+            if (tracker == nullptr) {
+                tracker = &disjoint_slot_groups_[disjoint_slot_cursor_];
+                disjoint_slot_cursor_ =
+                    (disjoint_slot_cursor_ + 1) & (disjoint_slot_groups_.size() - 1);
+                tracker->key = disjoint_group_key;
+                tracker->used_mask = 0;
+                tracker->primary_slot = 0;
+            }
+
+            uint32_t cand_mask = 0;
+            if (uncongested_mask != 0) {
+                cand_mask = uncongested_mask & ~tracker->used_mask;
+                if (cand_mask == 0) {
+                    if (stripe_ordinal == 1 && std::popcount(uncongested_mask) < 2) {
+                        // Only 1 uncongested slot exists and copy 0 already took it; place copy 1
+                        // on a distinct usable slot so 1+1 duplication stays slot-diverse.
+                        cand_mask = usable_mask & ~tracker->used_mask;
+                    }
+                    if (cand_mask == 0) {
+                        tracker->used_mask = 0;
+                        cand_mask = uncongested_mask;
+                    }
+                }
+            } else {
+                cand_mask = usable_mask & ~tracker->used_mask;
+                if (cand_mask == 0) {
+                    tracker->used_mask = 0;
+                    cand_mask = usable_mask;
+                }
+            }
+
+            std::array<uint8_t, kMaxDataSlots> cand_ring{};
+            size_t cand_n = 0;
+            for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                if (((cand_mask & (1u << s)) != 0) && is_usable(s)) {
+                    cand_ring[cand_n++] = s;
+                }
+            }
+            if (cand_n > 0) {
+                uint8_t chosen = cand_ring[0];
+                if (stripe_ordinal == 0 && ((cand_mask & (1u << primary_idx)) != 0) &&
+                    is_usable(primary_idx)) {
+                    chosen = primary_idx;
+                } else {
+                    size_t anchor = 0;
+                    for (size_t i = 0; i < cand_n; ++i) {
+                        if (cand_ring[i] >= primary_idx) {
+                            anchor = i;
+                            break;
+                        }
+                    }
+                    chosen = cand_ring[(anchor + stripe_ordinal) % cand_n];
+                    if (prefer_diverse_carrier && tracker->primary_slot >= 1 &&
+                        tracker->primary_slot <= negotiated_count_ &&
+                        slots_[tracker->primary_slot]) {
+                        const std::string& p_ep = slots_[tracker->primary_slot]->endpoint_name;
+                        if (!p_ep.empty() && slots_[chosen]->endpoint_name == p_ep) {
+                            for (size_t off = 0; off < cand_n; ++off) {
+                                const uint8_t alt = cand_ring[(anchor + stripe_ordinal + off) % cand_n];
+                                if (!slots_[alt]->endpoint_name.empty() &&
+                                    slots_[alt]->endpoint_name != p_ep) {
+                                    chosen = alt;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tracker->primary_slot == 0) {
+                    tracker->primary_slot = chosen;
+                }
+                tracker->used_mask |= (1u << chosen);
+                return slots_[chosen];
+            }
+        }
+
+        // Build the active rotation ring (`uncongested` slots first; fall back to `usable` slots
+        // only when every slot is congested, or when `stripe_ordinal >= 1` needs >= 2 distinct
+        // slots and only 1 slot is uncongested).
+        uint32_t ring_mask = (uncongested_mask != 0) ? uncongested_mask : usable_mask;
+        if (stripe_ordinal > 0 && std::popcount(ring_mask) < 2 && std::popcount(usable_mask) >= 2) {
+            ring_mask = usable_mask;
+        }
+
+        std::array<uint8_t, kMaxDataSlots> ring{};
+        size_t ring_n = 0;
+        for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+            if (((ring_mask & (1u << s)) != 0) && is_usable(s)) {
+                ring[ring_n++] = s;
+            }
+        }
+        if (ring_n == 0) {
+            for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                if (is_usable(s)) ring[ring_n++] = s;
+            }
+        }
+        if (ring_n == 0) return nullptr;
+
+        size_t base_pos = 0;
+        for (size_t i = 0; i < ring_n; ++i) {
+            if (ring[i] == primary_idx) {
+                base_pos = i;
+                break;
+            }
+        }
+
+        if (stripe_ordinal == 0 || ring_n == 1) {
+            return slots_[ring[base_pos]];
+        }
+
+        const uint8_t target_idx = ring[(base_pos + stripe_ordinal) % ring_n];
+        if (!prefer_diverse_carrier || target_idx != ring[base_pos]) {
+            const std::string primary_ep = slots_[ring[base_pos]]->endpoint_name;
+            if (!prefer_diverse_carrier || primary_ep.empty() ||
+                slots_[target_idx]->endpoint_name != primary_ep) {
+                return slots_[target_idx];
+            }
+            // If `stripe_ordinal == 1` (`1+1` duplicate) landed on the same carrier endpoint
+            // while another slot in `ring` rides a different endpoint, prefer carrier diversity!
+            if (stripe_ordinal == 1) {
+                for (size_t off = 1; off < ring_n; ++off) {
+                    const uint8_t alt = ring[(base_pos + off) % ring_n];
+                    if (!slots_[alt]->endpoint_name.empty() &&
+                        slots_[alt]->endpoint_name != primary_ep) {
+                        return slots_[alt];
+                    }
+                }
+            }
+        }
+        return slots_[target_idx];
+    }
+
+    bool enqueue_reliable_record(uint8_t record_kind,
+                                 std::span<const uint8_t> body,
+                                 uint32_t flow_hash,
+                                 uint8_t stripe_ordinal,
+                                 bool prefer_diverse_carrier) {
+        if (stopped_.load(std::memory_order_acquire)) return false;
+        uint64_t disjoint_key = 0;
+        if ((record_kind == kRecordRelData || record_kind == kRecordRelParity) &&
+            body.size() >= 12) {
+            const uint32_t fec_grp = read_be32(body.data() + 8);
+            if (fec_grp != 0) {
+                disjoint_key = (1ULL << 62) | uint64_t(fec_grp);
+            } else if (record_kind == kRecordRelData) {
+                const uint64_t seq = read_be64(body.data());
+                disjoint_key = (2ULL << 62) | (seq & ((1ULL << 62) - 1ULL));
+            }
+        }
+        const uint64_t sig = mix64(uint64_t(flow_hash == 0 ? 1u : flow_hash) ^ hash_k0_);
+        auto target = select_target_slot(sig, stripe_ordinal, prefer_diverse_carrier, disjoint_key);
+        if (!target) return false;
+        if (target->enqueue_data_record(record_kind, body)) {
+            return true;
+        }
+        // Selected slot's queue filled up: try any other uncongested/usable slot before dropping!
+        std::shared_ptr<SlotStream> fallback;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (has_session_ && negotiated_count_ >= 2) {
+                for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                    if (slots_[s] && slots_[s] != target &&
+                        !slots_[s]->closed.load(std::memory_order_relaxed) &&
+                        !slots_[s]->draining.load(std::memory_order_relaxed)) {
+                        fallback = slots_[s];
+                        break;
+                    }
+                }
+            }
+        }
+        if (fallback && fallback->enqueue_data_record(record_kind, body)) {
+            return true;
+        }
+        if (stripe_ordinal == 0 && record_kind == kRecordRelData) {
+            tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+
+    // Rescues unsent queued data records from a retiring/failed slot onto surviving live data
+    // carriers when available; counts unrescuable records toward `tx_queue_drops_`.
+    void rescue_or_drop_leftover_locked(const std::shared_ptr<SlotStream>& retiring_slot) noexcept {
+        if (!retiring_slot) return;
+        std::deque<QueuedDataRecord> leftover = retiring_slot->take_leftover_data_records();
+        if (leftover.empty()) return;
+
+        std::vector<std::shared_ptr<SlotStream>> survivors;
+        if (has_session_) {
+            if (negotiated_count_ == 0) {
+                if (slots_[0] && slots_[0] != retiring_slot &&
+                    !slots_[0]->closed.load(std::memory_order_relaxed)) {
+                    survivors.push_back(slots_[0]);
+                }
+            } else {
+                for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                    if (slots_[s] && slots_[s] != retiring_slot &&
+                        !slots_[s]->closed.load(std::memory_order_relaxed)) {
+                        survivors.push_back(slots_[s]);
+                    }
+                }
+            }
+        }
+
+        if (survivors.empty()) {
+            tx_queue_drops_.fetch_add(leftover.size(), std::memory_order_relaxed);
+            return;
+        }
+
+        size_t rr = 0;
+        size_t rescued = 0;
+        size_t dropped = 0;
+        for (auto& rec : leftover) {
+            bool placed = false;
+            for (size_t tries = 0; tries < survivors.size(); ++tries) {
+                auto& dst = survivors[(rr + tries) % survivors.size()];
+                if (dst->enqueue_data_record(rec.kind, rec.body)) {
+                    placed = true;
+                    rr = (rr + tries + 1) % survivors.size();
+                    break;
+                }
+            }
+            if (placed) {
+                ++rescued;
+            } else {
+                ++dropped;
+            }
+        }
+        if (rescued > 0) {
+            rescued_queue_packets_.fetch_add(rescued, std::memory_order_relaxed);
+        }
+        if (dropped > 0) {
+            tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
+        }
+    }
+
     LinkMetrics snapshot_metrics_locked() const noexcept {
         LinkMetrics m = metrics_;
+        m.congested = compute_all_data_congested_locked(now_ns());
         m.tx_packets = tx_packets_.load(std::memory_order_relaxed);
         m.rx_packets = rx_packets_.load(std::memory_order_relaxed);
         m.tx_queue_drops = tx_queue_drops_.load(std::memory_order_relaxed);
         m.slot_stalls = slot_stalls_.load(std::memory_order_relaxed);
         m.slot_rebinds = slot_rebinds_.load(std::memory_order_relaxed);
+        m.rescued_queue_packets = rescued_queue_packets_.load(std::memory_order_relaxed);
+        if (rel_sender_) {
+            const auto ts = rel_sender_->stats();
+            m.fec_parity_tx_packets = ts.fec_parity_tx;
+            m.duplicate_tx_packets = ts.duplicate_tx;
+        }
+        if (rel_receiver_) {
+            const auto rs = rel_receiver_->stats();
+            m.fec_recovered_packets = rs.fec_recovered;
+            m.duplicate_packets_dropped = rs.duplicates_dropped;
+            m.reorder_flushes = rs.reorder_flushes;
+        }
         return m;
     }
 
@@ -1307,12 +1769,16 @@ private:
             slot_had_bound_[s] = false;
         }
         has_session_ = false;
+        negotiated_reliability_ = false;
         ever_had_data_slot_ = false;
         opening_deadline_ns_ = 0;
         recovering_deadline_ns_ = 0;
         active_sid_.fill(0);
         pinned_endpoint_.clear();
+        endpoint_cooldown_until_ns_.clear();
         flow_cache_.clear();
+        disjoint_slot_groups_.fill({});
+        disjoint_slot_cursor_ = 0;
 
         session_open_.store(false, std::memory_order_release);
         if (!bgp_tx_ring_.empty()) {
@@ -1333,134 +1799,72 @@ private:
         uint8_t slot,
         uint64_t generation,
         CarrierSharing sharing,
+        std::string endpoint_name,
         std::shared_ptr<InboundStream> io,
-        std::unique_ptr<NoiseTransportSession> noise_sess,
-        std::unique_ptr<IpsecTcpSession> ipsec_sess) {
+        std::unique_ptr<CarrierSession> carrier_sess) {
         auto st = std::make_shared<SlotStream>();
         st->slot = slot;
         st->generation = generation;
-        st->framing = cfg_.framing;
         st->sharing = sharing;
+        st->endpoint_name = std::move(endpoint_name);
         st->io = std::move(io);
-        st->noise = std::move(noise_sess);
-        st->ipsec = std::move(ipsec_sess);
+        st->carrier = std::move(carrier_sess);
 
         const int64_t now = now_ns();
         st->activated_ns = now;
         st->hard_rekey_deadline_ns = now + int64_t(cfg_.rekey_seconds()) * kSecToNs;
         st->soft_rekey_deadline_ns = now + compute_soft_rekey_offset_ns(cfg_.rekey_seconds());
-        st->next_ipsec_maint_ns = now + kIpsecMaintenanceIntervalNs;
         st->last_probe_check_rx_ns = st->last_rx_authenticated_ns();
-        st->next_probe_due_ns = now + jitter_25pct_ns(int64_t(cfg_.probe_interval_ms) * kMsToNs);
+        st->last_probe_check_payload_tx = 0;
+        if (cfg_.probe_interval_explicit) {
+            st->idle_cadence_active = false;
+            st->next_probe_due_ns = now + jitter_25pct_ns(int64_t(cfg_.probe_interval_ms) * kMsToNs);
+        } else {
+            st->idle_cadence_active = true;
+            st->idle_entered_ns = now;
+            st->next_probe_due_ns = now + compute_idle_probe_delay_ns(cfg_);
+        }
         return st;
     }
 
     // ----------------------------------- Handshake & Binding I/O helpers ---
 
-    bool send_raw_control_record(FramingKind framing,
-                                 InboundStream& io,
-                                 NoiseTransportSession* noise,
-                                 IpsecTcpSession* ipsec,
+    bool send_raw_control_record(InboundStream& io,
+                                 CarrierSession& carrier,
                                  uint8_t kind,
                                  std::span<const uint8_t> body,
-                                 bool include_ipsec_link_id,
                                  std::string& error) {
-        if (framing == FramingKind::Noise) {
-            for (;;) {
-                const NoiseWriteStatus st = noise->send_record(io, kind, body, error);
-                if (st == NoiseWriteStatus::Ok) {
-                    uplink_bytes_counter_->fetch_add(2 + 1 + body.size() + kNoiseTagBytes,
-                                                     std::memory_order_relaxed);
-                    return true;
-                }
-                if (st == NoiseWriteStatus::Error || stopped_.load(std::memory_order_acquire)) {
-                    return false;
-                }
-                int wfd = io.splice_write_fd();
-                if (wfd >= 0) {
-                    pollfd pfd{wfd, POLLOUT, 0};
-                    (void)::poll(&pfd, 1, 10);
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
+        for (;;) {
+            size_t wire_bytes = 0;
+            const CarrierWriteStatus st = carrier.send_record(io, kind, body, &wire_bytes, error);
+            if (st == CarrierWriteStatus::Ok) {
+                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+                return true;
+            }
+            if (st == CarrierWriteStatus::Error || stopped_.load(std::memory_order_acquire)) {
+                return false;
+            }
+            int wfd = io.splice_write_fd();
+            if (wfd >= 0) {
+                pollfd pfd{wfd, POLLOUT, 0};
+                (void)::poll(&pfd, 1, 10);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
-
-        const auto lid = cfg_.link_id();
-        std::vector<uint8_t> frame;
-        frame.reserve(1 + (include_ipsec_link_id ? 16 : 0) + body.size());
-        frame.push_back(kind);
-        if (include_ipsec_link_id) {
-            frame.insert(frame.end(), lid.begin(), lid.end());
-        }
-        frame.insert(frame.end(), body.begin(), body.end());
-        if (!ipsec->send_control_record(io, frame, error)) return false;
-        uplink_bytes_counter_->fetch_add(frame.size(), std::memory_order_relaxed);
-        return true;
     }
 
-    bool receive_raw_logical_record(FramingKind framing,
-                                    InboundStream& io,
-                                    NoiseTransportSession* noise,
-                                    IpsecTcpSession* ipsec,
+    bool receive_raw_logical_record(InboundStream& io,
+                                    CarrierSession& carrier,
                                     uint8_t& kind_out,
                                     std::vector<uint8_t>& body_out,
                                     std::string& error) {
-        if (framing == FramingKind::Noise) {
-            if (!noise->receive_record(io, kind_out, body_out, error)) return false;
-            downlink_bytes_counter_->fetch_add(2 + 1 + body_out.size() + kNoiseTagBytes,
-                                               std::memory_order_relaxed);
-            return true;
+        size_t wire_bytes = 0;
+        if (!carrier.receive_record(io, kind_out, body_out, &wire_bytes, error)) return false;
+        if (wire_bytes > 0) {
+            downlink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
         }
-
-        IpsecDecodedFrame frame;
-        for (;;) {
-            if (!ipsec->receive_frame(io, frame, error)) return false;
-            if (frame.kind == IpsecRxKind::IkeControl) {
-                continue;
-            }
-            if (frame.kind == IpsecRxKind::Ipv4Packet) {
-                kind_out = kRecordIpv4;
-                body_out = std::move(frame.payload);
-                downlink_bytes_counter_->fetch_add(body_out.size(), std::memory_order_relaxed);
-                return true;
-            }
-            if (frame.kind == IpsecRxKind::Ipv6Packet) {
-                kind_out = kRecordIpv6;
-                body_out = std::move(frame.payload);
-                downlink_bytes_counter_->fetch_add(body_out.size(), std::memory_order_relaxed);
-                return true;
-            }
-            // ESP Next Header = 253 (Nitrogen control record 0x01..0x21).
-            if (frame.payload.empty()) {
-                error = "empty ipsec control record";
-                return false;
-            }
-            const uint8_t k = frame.payload[0];
-            if (k >= kRecordOpen && k <= kRecordAttachOk) {
-                if (frame.payload.size() < 1 + 16) {
-                    error = "truncated ipsec binding record";
-                    return false;
-                }
-                const auto lid = cfg_.link_id();
-                if (CRYPTO_memcmp(frame.payload.data() + 1, lid.data(), 16) != 0) {
-                    error = "ipsec linkId mismatch";
-                    return false;
-                }
-                kind_out = k;
-                body_out.assign(frame.payload.begin() + 17, frame.payload.end());
-                downlink_bytes_counter_->fetch_add(frame.payload.size(), std::memory_order_relaxed);
-                return true;
-            }
-            if (k == kRecordBgpData || k == kRecordBgpAck || k == kRecordPing || k == kRecordPong) {
-                kind_out = k;
-                body_out.assign(frame.payload.begin() + 1, frame.payload.end());
-                downlink_bytes_counter_->fetch_add(frame.payload.size(), std::memory_order_relaxed);
-                return true;
-            }
-            error = "illegal record kind inside ipsec NextHdr=253";
-            return false;
-        }
+        return true;
     }
 
     // --------------------------------------------------- Steady-state I/O ---
@@ -1481,21 +1885,39 @@ private:
     }
 
     void run_slot_tx(const std::shared_ptr<SlotStream>& st) {
+        struct ScopedWriteTracker {
+            std::atomic<int64_t>& ts;
+            explicit ScopedWriteTracker(std::atomic<int64_t>& t) noexcept : ts(t) {
+                ts.store(now_ns(), std::memory_order_relaxed);
+            }
+            ~ScopedWriteTracker() { ts.store(0, std::memory_order_relaxed); }
+        };
+
         std::string err;
         std::vector<uint8_t> bgp_chunk_buf;
+        std::vector<QueuedDataRecord> data_batch;
+        std::vector<LogicalRecordView> batch_views;
+        data_batch.reserve(kMaxTxCoalesceRecords);
+        batch_views.reserve(kMaxTxCoalesceRecords);
+
         for (;;) {
             if (stopped_.load(std::memory_order_acquire) ||
                 st->closed.load(std::memory_order_acquire)) {
                 break;
             }
 
-            if (st->framing == FramingKind::Noise && st->noise && st->noise->has_pending_tx()) {
-                const NoiseWriteStatus ws = st->noise->flush_pending_tx(*st->io, err);
-                if (ws == NoiseWriteStatus::Error) {
+            if (st->carrier && st->carrier->has_pending_tx()) {
+                CarrierWriteStatus ws = CarrierWriteStatus::Ok;
+                {
+                    ScopedWriteTracker wt(st->active_write_since_ns);
+                    ws = st->carrier->flush_pending_tx(*st->io, err);
+                }
+                if (ws == CarrierWriteStatus::Error) {
                     st->request_close();
                     break;
                 }
-                if (ws == NoiseWriteStatus::Again) {
+                if (ws == CarrierWriteStatus::Again) {
+                    ScopedWriteTracker wt(st->active_write_since_ns);
                     int wfd = st->io->splice_write_fd();
                     if (wfd >= 0) {
                         pollfd pfd{wfd, POLLOUT, 0};
@@ -1507,18 +1929,15 @@ private:
                 }
             }
 
-            bool do_dpd = false;
-            bool do_maint = false;
             std::optional<QueuedControlFrame> ctrl;
             bool check_bgp = false;
-            std::vector<uint8_t> ip_pkt;
+            data_batch.clear();
 
             {
                 std::unique_lock<std::mutex> lock(st->tx_mu);
                 st->tx_cv.wait(lock, [&]() {
                     return st->closed.load(std::memory_order_relaxed) ||
-                           stopped_.load(std::memory_order_relaxed) || st->dpd_requested ||
-                           st->ipsec_maint_requested || !st->ctrl_queue.empty() ||
+                           stopped_.load(std::memory_order_relaxed) || !st->ctrl_queue.empty() ||
                            (st->slot == 0 && st->bgp_data_ready) || !st->ip_queue.empty();
                 });
 
@@ -1527,59 +1946,48 @@ private:
                     break;
                 }
 
-                // Strict priority 1: IKE DPD / maintenance and control frames (ACK, PING, PONG).
-                if (st->dpd_requested) {
-                    do_dpd = true;
-                    st->dpd_requested = false;
-                } else if (st->ipsec_maint_requested) {
-                    do_maint = true;
-                    st->ipsec_maint_requested = false;
-                } else if (!st->ctrl_queue.empty()) {
+                // Strict priority 1: control frames (ACK, PING, PONG, REPLACE).
+                if (!st->ctrl_queue.empty()) {
                     ctrl = std::move(st->ctrl_queue.front());
                     st->ctrl_queue.pop_front();
                 } else if (st->slot == 0 && st->bgp_data_ready) {
                     // Strict priority 2: slot-0 BGP byte stream.
                     check_bgp = true;
                 } else if (!st->ip_queue.empty()) {
-                    // Priority 3: forwarded IPv4/IPv6 packets.
-                    ip_pkt = std::move(st->ip_queue.front());
-                    st->ip_queue.pop_front();
-                    st->ip_queue_bytes -= ip_pkt.size();
+                    // Priority 3: coalesce up to 32 ready IP/FEC records (<= 16,432 B) into
+                    // one AEAD batch frame (0 us hold when 1 packet is queued).
+                    size_t batch_bytes = 0;
+                    while (!st->ip_queue.empty() && data_batch.size() < kMaxTxCoalesceRecords) {
+                        const size_t next_need = 3 + st->ip_queue.front().body.size();
+                        if (!data_batch.empty() &&
+                            batch_bytes + next_need > kCarrierMaxPlaintextBytes) {
+                            break;
+                        }
+                        QueuedDataRecord rec = std::move(st->ip_queue.front());
+                        st->ip_queue.pop_front();
+                        st->ip_queue_bytes -= rec.body.size();
+                        if (!rec.body.empty()) {
+                            batch_bytes += 3 + rec.body.size();
+                            data_batch.push_back(std::move(rec));
+                        }
+                    }
+                    st->atomic_queued_bytes.store(st->ip_queue_bytes, std::memory_order_relaxed);
                 }
             }
 
-            if (do_dpd && st->ipsec) {
-                if (!st->ipsec->send_dpd_probe(*st->io, err)) {
-                    st->request_close();
-                    break;
-                }
-                continue;
-            }
-            if (do_maint && st->ipsec) {
-                if (!st->ipsec->poll_maintenance(*st->io, err)) {
-                    st->request_close();
-                    break;
-                }
-                continue;
-            }
             if (ctrl.has_value()) {
-                if (st->framing == FramingKind::Noise) {
-                    const NoiseWriteStatus ws =
-                        st->noise->send_record(*st->io, ctrl->kind, ctrl->body, err);
-                    if (ws == NoiseWriteStatus::Error) {
-                        st->request_close();
-                        break;
-                    }
-                    uplink_bytes_counter_->fetch_add(2 + 1 + ctrl->body.size() + kNoiseTagBytes,
-                                                     std::memory_order_relaxed);
-                } else {
-                    if (!send_raw_control_record(st->framing, *st->io, nullptr, st->ipsec.get(),
-                                                 ctrl->kind, ctrl->body,
-                                                 /*include_ipsec_link_id=*/false, err)) {
-                        st->request_close();
-                        break;
-                    }
+                size_t wire_bytes = 0;
+                ScopedWriteTracker wt(st->active_write_since_ns);
+                const CarrierWriteStatus ws =
+                    st->carrier->send_record(*st->io, ctrl->kind, ctrl->body, &wire_bytes, err);
+                if (ws == CarrierWriteStatus::Error) {
+                    st->request_close();
+                    break;
                 }
+                if (ctrl->kind == kRecordBgpAck) {
+                    st->payload_tx_records.fetch_add(1, std::memory_order_relaxed);
+                }
+                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
                 continue;
             }
 
@@ -1610,57 +2018,54 @@ private:
                     continue;
                 }
 
-                if (st->framing == FramingKind::Noise) {
-                    const NoiseWriteStatus ws =
-                        st->noise->send_record(*st->io, kRecordBgpData, bgp_chunk_buf, err);
-                    OPENSSL_cleanse(bgp_chunk_buf.data(), bgp_chunk_buf.size());
-                    if (ws == NoiseWriteStatus::Error) {
-                        st->request_close();
-                        break;
-                    }
-                    uplink_bytes_counter_->fetch_add(2 + 1 + bgp_chunk_buf.size() + kNoiseTagBytes,
-                                                     std::memory_order_relaxed);
-                } else {
-                    const bool ok = send_raw_control_record(
-                        st->framing, *st->io, nullptr, st->ipsec.get(), kRecordBgpData,
-                        bgp_chunk_buf, /*include_ipsec_link_id=*/false, err);
-                    OPENSSL_cleanse(bgp_chunk_buf.data(), bgp_chunk_buf.size());
-                    if (!ok) {
-                        st->request_close();
-                        break;
-                    }
+                size_t wire_bytes = 0;
+                ScopedWriteTracker wt(st->active_write_since_ns);
+                const CarrierWriteStatus ws = st->carrier->send_record(
+                    *st->io, kRecordBgpData, bgp_chunk_buf, &wire_bytes, err);
+                OPENSSL_cleanse(bgp_chunk_buf.data(), bgp_chunk_buf.size());
+                if (ws == CarrierWriteStatus::Error) {
+                    st->request_close();
+                    break;
                 }
+                st->payload_tx_records.fetch_add(1, std::memory_order_relaxed);
+                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
                 continue;
             }
 
-            if (!ip_pkt.empty()) {
-                const uint8_t ip_kind = static_cast<uint8_t>(ip_pkt[0] >> 4) == 4
-                                            ? kRecordIpv4
-                                            : kRecordIpv6;
-                if (st->framing == FramingKind::Noise) {
-                    const NoiseWriteStatus ws =
-                        st->noise->send_record(*st->io, ip_kind, ip_pkt, err);
-                    if (ws == NoiseWriteStatus::Error) {
-                        st->request_close();
-                        break;
+            if (!data_batch.empty()) {
+                batch_views.clear();
+                uint64_t logical_ip_pkts = 0;
+                for (const auto& rec : data_batch) {
+                    batch_views.push_back(LogicalRecordView{rec.kind, rec.body});
+                    if (rec.kind == kRecordIpv4 || rec.kind == kRecordIpv6 ||
+                        (rec.kind == kRecordRelData && rec.body.size() >= kRelHeaderBytes &&
+                         (rec.body[15] & kRelFlagDuplicateCopy) == 0)) {
+                        ++logical_ip_pkts;
                     }
-                    uplink_bytes_counter_->fetch_add(2 + 1 + ip_pkt.size() + kNoiseTagBytes,
-                                                     std::memory_order_relaxed);
-                } else {
-                    if (!st->ipsec->send_ip_packet(*st->io, ip_pkt, err)) {
-                        st->request_close();
-                        break;
-                    }
-                    uplink_bytes_counter_->fetch_add(ip_pkt.size(), std::memory_order_relaxed);
                 }
-                tx_packets_.fetch_add(1, std::memory_order_relaxed);
 
-                if (st->framing == FramingKind::Noise && st->noise) {
-                    if (st->noise->hard_record_limit_reached()) {
+                size_t wire_bytes = 0;
+                {
+                    ScopedWriteTracker wt(st->active_write_since_ns);
+                    const CarrierWriteStatus ws =
+                        st->carrier->send_batch(*st->io, batch_views, &wire_bytes, err);
+                    if (ws == CarrierWriteStatus::Error) {
                         st->request_close();
                         break;
                     }
-                    if (st->noise->soft_record_limit_reached()) {
+                }
+                st->payload_tx_records.fetch_add(data_batch.size(), std::memory_order_relaxed);
+                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+                if (logical_ip_pkts > 0) {
+                    tx_packets_.fetch_add(logical_ip_pkts, std::memory_order_relaxed);
+                }
+
+                if (st->carrier) {
+                    if (st->carrier->hard_frame_limit_reached()) {
+                        st->request_close();
+                        break;
+                    }
+                    if (st->carrier->soft_frame_limit_reached()) {
                         trigger_soft_rekey(st);
                     }
                 }
@@ -1675,8 +2080,7 @@ private:
 
         while (!stopped_.load(std::memory_order_acquire) &&
                !st->closed.load(std::memory_order_acquire)) {
-            if (!receive_raw_logical_record(st->framing, *st->io, st->noise.get(), st->ipsec.get(),
-                                            kind, body, err)) {
+            if (!receive_raw_logical_record(*st->io, *st->carrier, kind, body, err)) {
                 break;
             }
 
@@ -1684,11 +2088,11 @@ private:
                 break;
             }
 
-            if (st->framing == FramingKind::Noise && st->noise) {
-                if (st->noise->hard_record_limit_reached()) {
+            if (st->carrier) {
+                if (st->carrier->hard_frame_limit_reached()) {
                     break;
                 }
-                if (st->noise->soft_record_limit_reached()) {
+                if (st->carrier->soft_frame_limit_reached()) {
                     trigger_soft_rekey(st);
                 }
             }
@@ -1741,6 +2145,9 @@ private:
                     const uint32_t sample_us = static_cast<uint32_t>(
                         std::max<int64_t>(1, (now - st->pending_probe_sent_ns) / 1000));
                     st->probe_in_flight = false;
+                    // Account for our own probe's PONG so idle cadence does not mistake
+                    // the PONG reply for fresh inbound user traffic.
+                    st->last_probe_check_rx_ns = st->last_rx_authenticated_ns();
                     st->srtt_us =
                         (st->srtt_us == 0) ? sample_us : ((st->srtt_us * 7 + sample_us) / 8);
                     recompute_sharing_and_rtt_locked();
@@ -1748,7 +2155,7 @@ private:
                 return true;
             }
             case kRecordReplace: {
-                if (st->framing != FramingKind::Noise || !body.empty()) return false;
+                if (!body.empty()) return false;
                 if (spec_.mode == LinkMode::Dial) {
                     bool wake = false;
                     {
@@ -1854,6 +2261,25 @@ private:
                 fire_packet_sink(body);
                 return true;
             }
+            case kRecordRelData:
+            case kRecordRelParity: {
+                uint16_t cur_mtu = 0;
+                bool allowed_slot = false;
+                bool rel_active = false;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (!has_session_) return false;
+                    if (slots_[st->slot] != st) return false;
+                    rel_active = negotiated_reliability_;
+                    cur_mtu = negotiated_mtu_;
+                    allowed_slot = (negotiated_count_ == 0)
+                                       ? (st->slot == 0)
+                                       : (st->slot >= 1 && st->slot <= negotiated_count_);
+                }
+                if (!rel_active || !allowed_slot || !rel_receiver_) return false;
+                return (kind == kRecordRelData) ? rel_receiver_->on_rel_data(body, cur_mtu)
+                                                : rel_receiver_->on_rel_parity(body, cur_mtu);
+            }
             default:
                 // Repeated OPEN/ATTACH or unknown record kind after binding terminates stream.
                 return false;
@@ -1875,12 +2301,9 @@ private:
                 return;
             }
 
-            const size_t dropped = st->discard_leftover_ip();
-            if (dropped > 0) {
-                tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
-            }
             slots_[st->slot].reset();
             slot_replace_requested_[st->slot] = false;
+            rescue_or_drop_leftover_locked(st);
 
             if (!has_session_) return;
 
@@ -1976,6 +2399,14 @@ private:
             int client_fd = accept_client(listener_fd_, stop_pipe_);
             if (client_fd < 0) break;
 
+            if (!cfg_.allow_from_cidrs.empty() &&
+                !peer_socket_matches_allow_from(client_fd, cfg_.allow_from_cidrs)) {
+                linger lg{1, 0};
+                (void)::setsockopt(client_fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                ::close(client_fd);
+                continue;
+            }
+
             if (pending_handshakes_.load(std::memory_order_relaxed) >= kMaxPendingHandshakes) {
                 ::close(client_fd);
                 continue;
@@ -2008,28 +2439,16 @@ private:
         } guard{this, watch_id};
 
         std::string err;
-        std::unique_ptr<NoiseTransportSession> noise_sess;
-        std::unique_ptr<IpsecTcpSession> ipsec_sess;
-
-        if (cfg_.framing == FramingKind::Noise) {
-            noise_sess = std::make_unique<NoiseTransportSession>();
-            if (!noise_server_handshake(cfg_.noise, *io, *noise_sess, err)) {
-                io->abort();
-                return;
-            }
-        } else {
-            ipsec_sess = IpsecTcpSession::create_listener(cfg_.ipsec);
-            if (!ipsec_sess || !ipsec_sess->handshake(*io, err)) {
-                io->abort();
-                return;
-            }
+        auto carrier_sess = std::make_unique<CarrierSession>();
+        if (!carrier_server_handshake(cfg_.carrier, *io, *carrier_sess, err)) {
+            io->abort();
+            return;
         }
 
         // First authenticated record must be `01 OPEN` or `03 ATTACH`.
         uint8_t first_kind = 0;
         std::vector<uint8_t> first_body;
-        if (!receive_raw_logical_record(cfg_.framing, *io, noise_sess.get(), ipsec_sess.get(),
-                                        first_kind, first_body, err)) {
+        if (!receive_raw_logical_record(*io, *carrier_sess, first_kind, first_body, err)) {
             io->abort();
             return;
         }
@@ -2048,12 +2467,16 @@ private:
             }
 
             if (first_kind == kRecordOpen) {
-                if (first_body.size() != 3) {
+                if (first_body.size() != 3 && first_body.size() != 4) {
                     io->abort();
                     return;
                 }
                 const uint8_t dialer_count = first_body[0];
                 const uint16_t dialer_mtu = read_be16(first_body.data() + 1);
+                const bool extended_open = (first_body.size() == 4);
+                const uint8_t dialer_flags = extended_open ? first_body[3] : 0;
+                const uint8_t ack_flags =
+                    static_cast<uint8_t>(dialer_flags & kOpenFlagReliabilityV1);
                 if (dialer_count > kMaxDataSlots || dialer_mtu < kMinLinkMtu ||
                     dialer_mtu > kMaxLinkMtu) {
                     io->abort();
@@ -2075,19 +2498,25 @@ private:
                     }
                 }
 
-                uint8_t ok_body[19];
+                uint8_t ok_body[20];
                 std::memcpy(ok_body, new_sid.data(), 16);
                 ok_body[16] = neg_count;
                 write_be16(ok_body + 17, neg_mtu);
-                if (!send_raw_control_record(cfg_.framing, *io, noise_sess.get(), ipsec_sess.get(),
-                                             kRecordOpenOk, ok_body,
-                                             /*include_ipsec_link_id=*/true, err)) {
+                ok_body[19] = ack_flags;
+                const size_t ok_len = extended_open ? 20 : 19;
+                if (!send_raw_control_record(*io, *carrier_sess, kRecordOpenOk,
+                                             std::span<const uint8_t>(ok_body, ok_len), err)) {
                     io->abort();
                     return;
                 }
 
-                bound_stream = make_bound_slot_stream(0, 0, CarrierSharing::Dedicated, io,
-                                                      std::move(noise_sess), std::move(ipsec_sess));
+                const bool rel_negotiated = (ack_flags & kOpenFlagReliabilityV1) != 0;
+                if (rel_sender_) rel_sender_->reset_session();
+                if (rel_receiver_) rel_receiver_->reset_session(neg_mtu);
+
+                bound_stream = make_bound_slot_stream(0, 0, CarrierSharing::Dedicated,
+                                                      std::string(), io,
+                                                      std::move(carrier_sess));
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (has_session_) {
@@ -2095,6 +2524,7 @@ private:
                         tear_down_session_locked(to_retire, state_snap);
                     }
                     has_session_ = true;
+                    negotiated_reliability_ = rel_negotiated;
                     active_sid_ = new_sid;
                     negotiated_count_ = neg_count;
                     negotiated_mtu_ = neg_mtu;
@@ -2187,9 +2617,7 @@ private:
                 ok_body[16] = slot;
                 write_be64(ok_body + 17, gen);
                 write_be64(ok_body + 25, (slot == 0) ? local_rx_snapshot : 0ULL);
-                if (!send_raw_control_record(cfg_.framing, *io, noise_sess.get(), ipsec_sess.get(),
-                                             kRecordAttachOk, ok_body,
-                                             /*include_ipsec_link_id=*/true, err)) {
+                if (!send_raw_control_record(*io, *carrier_sess, kRecordAttachOk, ok_body, err)) {
                     io->abort();
                     // If we fenced slot 0 and ATTACH_OK write failed, start recovery grace.
                     if (slot == 0) {
@@ -2213,8 +2641,9 @@ private:
                     return;
                 }
 
-                bound_stream = make_bound_slot_stream(slot, gen, CarrierSharing::Dedicated, io,
-                                                      std::move(noise_sess), std::move(ipsec_sess));
+                bound_stream = make_bound_slot_stream(slot, gen, CarrierSharing::Dedicated,
+                                                      std::string(), io,
+                                                      std::move(carrier_sess));
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (!has_session_ ||
@@ -2222,19 +2651,17 @@ private:
                         io->abort();
                         return;
                     }
-                    if (slots_[slot]) {
-                        const size_t dropped = slots_[slot]->discard_leftover_ip();
-                        if (dropped > 0) {
-                            tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
-                        }
-                        to_retire.push_back(std::move(slots_[slot]));
-                    }
+                    std::shared_ptr<SlotStream> prev_slot = std::move(slots_[slot]);
                     if (slot_had_bound_[slot]) {
                         slot_rebinds_.fetch_add(1, std::memory_order_relaxed);
                     }
                     slot_had_bound_[slot] = true;
                     slot_highest_gen_[slot] = gen;
                     slots_[slot] = bound_stream;
+                    if (prev_slot) {
+                        rescue_or_drop_leftover_locked(prev_slot);
+                        to_retire.push_back(std::move(prev_slot));
+                    }
                     if (slot == 0) {
                         recovering_deadline_ns_ = 0;
                         if (tx_sent_ < tx_next_) {
@@ -2347,25 +2774,6 @@ private:
             if (target_data_slot >= 1) {
                 if (dial_and_attach_slot(target_data_slot, pinned_ep)) {
                     backoff_ms = 50;
-                    // On `ipsec-tcp` and `gm-ipsec-tcp`, pace consecutive data-slot dials
-                    // by uniform random `50..250 ms`.
-                    if (cfg_.framing != FramingKind::Noise) {
-                        bool more_data_slots_pending = false;
-                        {
-                            std::lock_guard<std::mutex> lock(mu_);
-                            for (uint8_t s = 1; s <= negotiated_count_; ++s) {
-                                if (!slots_[s] ||
-                                    slots_[s]->closed.load(std::memory_order_relaxed) ||
-                                    slot_replace_requested_[s]) {
-                                    more_data_slots_pending = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (more_data_slots_pending) {
-                            sleep_dialer_ms(random_range_i64(50, 250));
-                        }
-                    }
                     continue;
                 }
                 sleep_dialer_ms(std::min<int64_t>(1000, backoff_ms));
@@ -2395,9 +2803,74 @@ private:
         }
     }
 
+    DialedLinkStream dial_slot_with_policy(uint8_t slot,
+                                           const std::string& session_pinned_ep,
+                                           std::string& error) {
+        const bool stripe_active =
+            cfg_.reliability.enabled && cfg_.reliability.stripe_landings &&
+            spec_.via_endpoints.size() >= 2;
+        if (!stripe_active) {
+            return dial_stream_once(session_pinned_ep, error);
+        }
+
+        const int64_t now = now_ns();
+        std::vector<std::string> healthy_order;
+        std::vector<std::string> cooled_order;
+        const size_t n = spec_.via_endpoints.size();
+        healthy_order.reserve(n);
+        cooled_order.reserve(n);
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto push_ep = [&](const std::string& ep) {
+                if (ep.empty()) return;
+                if (std::find(healthy_order.begin(), healthy_order.end(), ep) !=
+                        healthy_order.end() ||
+                    std::find(cooled_order.begin(), cooled_order.end(), ep) !=
+                        cooled_order.end()) {
+                    return;
+                }
+                const auto it = endpoint_cooldown_until_ns_.find(ep);
+                if (it != endpoint_cooldown_until_ns_.end() && now < it->second) {
+                    cooled_order.push_back(ep);
+                } else {
+                    healthy_order.push_back(ep);
+                }
+            };
+
+            if (slot == 0 && !session_pinned_ep.empty()) {
+                push_ep(session_pinned_ep);
+            }
+            const size_t start_idx = (slot >= 1) ? (size_t(slot - 1) % n) : 0;
+            for (size_t i = 0; i < n; ++i) {
+                push_ep(spec_.via_endpoints[(start_idx + i) % n]);
+            }
+        }
+
+        auto try_list = [&](const std::vector<std::string>& list) -> DialedLinkStream {
+            for (const auto& ep : list) {
+                DialedLinkStream d = dial_stream_once(ep, error);
+                if (d.stream) {
+                    if (d.endpoint_name.empty()) d.endpoint_name = ep;
+                    std::lock_guard<std::mutex> lock(mu_);
+                    endpoint_cooldown_until_ns_.erase(ep);
+                    return d;
+                }
+                std::lock_guard<std::mutex> lock(mu_);
+                endpoint_cooldown_until_ns_[ep] = now_ns() + kEndpointCooldownNs;
+            }
+            return {};
+        };
+
+        if (DialedLinkStream ok = try_list(healthy_order); ok.stream) {
+            return ok;
+        }
+        return try_list(cooled_order);
+    }
+
     bool dial_and_open_new_session() {
         std::string err;
-        DialedLinkStream dialed = dial_stream_once(/*pinned_ep=*/"", err);
+        DialedLinkStream dialed = dial_slot_with_policy(0, /*session_pinned_ep=*/"", err);
         if (!dialed.stream) return false;
 
         const uint64_t watch_id =
@@ -2415,37 +2888,29 @@ private:
             ~WatchGuard() { release(); }
         } guard{this, watch_id};
 
-        std::unique_ptr<NoiseTransportSession> noise_sess;
-        std::unique_ptr<IpsecTcpSession> ipsec_sess;
-        if (cfg_.framing == FramingKind::Noise) {
-            noise_sess = std::make_unique<NoiseTransportSession>();
-            if (!noise_client_handshake(cfg_.noise, *dialed.stream, *noise_sess, err)) {
-                dialed.stream->abort();
-                return false;
-            }
-        } else {
-            ipsec_sess = IpsecTcpSession::create_dialer(cfg_.ipsec);
-            if (!ipsec_sess || !ipsec_sess->handshake(*dialed.stream, err)) {
-                dialed.stream->abort();
-                return false;
-            }
+        auto carrier_sess = std::make_unique<CarrierSession>();
+        if (!carrier_client_handshake(cfg_.carrier, *dialed.stream, *carrier_sess, err)) {
+            dialed.stream->abort();
+            return false;
         }
 
-        uint8_t open_body[3];
+        uint8_t open_body[4];
         open_body[0] = cfg_.effective_streams;
         write_be16(open_body + 1, cfg_.mtu);
-        if (!send_raw_control_record(cfg_.framing, *dialed.stream, noise_sess.get(),
-                                     ipsec_sess.get(), kRecordOpen, open_body,
-                                     /*include_ipsec_link_id=*/true, err)) {
+        open_body[3] = kOpenFlagReliabilityV1;
+        const size_t open_len = cfg_.reliability.enabled ? 4 : 3;
+        if (!send_raw_control_record(*dialed.stream, *carrier_sess, kRecordOpen,
+                                     std::span<const uint8_t>(open_body, open_len), err)) {
             dialed.stream->abort();
             return false;
         }
 
         uint8_t resp_kind = 0;
         std::vector<uint8_t> resp_body;
-        if (!receive_raw_logical_record(cfg_.framing, *dialed.stream, noise_sess.get(),
-                                        ipsec_sess.get(), resp_kind, resp_body, err) ||
-            resp_kind != kRecordOpenOk || resp_body.size() != 19) {
+        if (!receive_raw_logical_record(*dialed.stream, *carrier_sess, resp_kind, resp_body, err) ||
+            resp_kind != kRecordOpenOk ||
+            (resp_body.size() != 19 && resp_body.size() != 20) ||
+            (!cfg_.reliability.enabled && resp_body.size() != 19)) {
             dialed.stream->abort();
             return false;
         }
@@ -2454,6 +2919,7 @@ private:
         std::memcpy(sid.data(), resp_body.data(), 16);
         const uint8_t neg_count = resp_body[16];
         const uint16_t neg_mtu = read_be16(resp_body.data() + 17);
+        const uint8_t ack_flags = (resp_body.size() == 20) ? resp_body[19] : 0;
         if (neg_count > cfg_.effective_streams ||
             (cfg_.effective_streams == 0 && neg_count != 0) || neg_mtu < kMinLinkMtu ||
             neg_mtu > cfg_.mtu) {
@@ -2461,8 +2927,13 @@ private:
             return false;
         }
 
-        auto bound_stream = make_bound_slot_stream(0, 0, dialed.sharing, dialed.stream,
-                                                   std::move(noise_sess), std::move(ipsec_sess));
+        const bool rel_negotiated =
+            cfg_.reliability.enabled && ((ack_flags & kOpenFlagReliabilityV1) != 0);
+        if (rel_sender_) rel_sender_->reset_session();
+        if (rel_receiver_) rel_receiver_->reset_session(neg_mtu);
+
+        auto bound_stream = make_bound_slot_stream(0, 0, dialed.sharing, dialed.endpoint_name,
+                                                   dialed.stream, std::move(carrier_sess));
         std::optional<LinkMetrics> state_snap;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -2471,6 +2942,7 @@ private:
                 return false;
             }
             has_session_ = true;
+            negotiated_reliability_ = rel_negotiated;
             active_sid_ = sid;
             pinned_endpoint_ = dialed.endpoint_name;
             negotiated_count_ = neg_count;
@@ -2547,7 +3019,7 @@ private:
         };
 
         std::string err;
-        DialedLinkStream dialed = dial_stream_once(pinned_ep, err);
+        DialedLinkStream dialed = dial_slot_with_policy(slot, pinned_ep, err);
         if (!dialed.stream) {
             restore_draining();
             return false;
@@ -2568,22 +3040,11 @@ private:
             ~WatchGuard() { release(); }
         } guard{this, watch_id};
 
-        std::unique_ptr<NoiseTransportSession> noise_sess;
-        std::unique_ptr<IpsecTcpSession> ipsec_sess;
-        if (cfg_.framing == FramingKind::Noise) {
-            noise_sess = std::make_unique<NoiseTransportSession>();
-            if (!noise_client_handshake(cfg_.noise, *dialed.stream, *noise_sess, err)) {
-                restore_draining();
-                dialed.stream->abort();
-                return false;
-            }
-        } else {
-            ipsec_sess = IpsecTcpSession::create_dialer(cfg_.ipsec);
-            if (!ipsec_sess || !ipsec_sess->handshake(*dialed.stream, err)) {
-                restore_draining();
-                dialed.stream->abort();
-                return false;
-            }
+        auto carrier_sess = std::make_unique<CarrierSession>();
+        if (!carrier_client_handshake(cfg_.carrier, *dialed.stream, *carrier_sess, err)) {
+            restore_draining();
+            dialed.stream->abort();
+            return false;
         }
 
         // For slot 0 replacement, fence the old slot-0 stream at a record boundary
@@ -2611,9 +3072,8 @@ private:
         write_be64(attach_body + 17, gen);
         write_be64(attach_body + 25, (slot == 0) ? my_rx_snapshot : 0ULL);
 
-        if (!send_raw_control_record(cfg_.framing, *dialed.stream, noise_sess.get(),
-                                     ipsec_sess.get(), kRecordAttach, attach_body,
-                                     /*include_ipsec_link_id=*/true, err)) {
+        if (!send_raw_control_record(*dialed.stream, *carrier_sess, kRecordAttach, attach_body,
+                                     err)) {
             restore_draining();
             dialed.stream->abort();
             handle_failed_slot0_cutover_if_needed(slot, sid);
@@ -2622,8 +3082,7 @@ private:
 
         uint8_t resp_kind = 0;
         std::vector<uint8_t> resp_body;
-        if (!receive_raw_logical_record(cfg_.framing, *dialed.stream, noise_sess.get(),
-                                        ipsec_sess.get(), resp_kind, resp_body, err) ||
+        if (!receive_raw_logical_record(*dialed.stream, *carrier_sess, resp_kind, resp_body, err) ||
             resp_kind != kRecordAttachOk || resp_body.size() != 33) {
             restore_draining();
             dialed.stream->abort();
@@ -2642,8 +3101,8 @@ private:
             return false;
         }
 
-        auto bound_stream = make_bound_slot_stream(slot, gen, dialed.sharing, dialed.stream,
-                                                   std::move(noise_sess), std::move(ipsec_sess));
+        auto bound_stream = make_bound_slot_stream(slot, gen, dialed.sharing, dialed.endpoint_name,
+                                                   dialed.stream, std::move(carrier_sess));
 
         std::vector<std::shared_ptr<SlotStream>> to_retire;
         std::optional<LinkMetrics> state_snap;
@@ -2673,17 +3132,14 @@ private:
                     tx_base_ = peer_rx_next;
                     tx_sent_ = peer_rx_next;
                     recovering_deadline_ns_ = 0;
+                    if (!dialed.endpoint_name.empty()) {
+                        pinned_endpoint_ = dialed.endpoint_name;
+                    }
                 }
             }
 
             if (!impossible_offset) {
-                if (slots_[slot]) {
-                    const size_t dropped = slots_[slot]->discard_leftover_ip();
-                    if (dropped > 0) {
-                        tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
-                    }
-                    to_retire.push_back(std::move(slots_[slot]));
-                }
+                std::shared_ptr<SlotStream> prev_slot = std::move(slots_[slot]);
                 if (slot_had_bound_[slot]) {
                     slot_rebinds_.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2691,6 +3147,10 @@ private:
                 slot_highest_gen_[slot] = gen;
                 slot_replace_requested_[slot] = false;
                 slots_[slot] = bound_stream;
+                if (prev_slot) {
+                    rescue_or_drop_leftover_locked(prev_slot);
+                    to_retire.push_back(std::move(prev_slot));
+                }
                 if (slot == 0 && tx_sent_ < tx_next_) {
                     bound_stream->notify_bgp_tx();
                 }
@@ -2771,7 +3231,6 @@ private:
             std::vector<std::shared_ptr<SlotStream>> streams_to_close;
             std::vector<std::pair<std::shared_ptr<SlotStream>, uint64_t>> pings_to_send;
             std::vector<std::shared_ptr<SlotStream>> replaces_to_send;
-            std::vector<std::pair<std::shared_ptr<SlotStream>, std::pair<bool, bool>>> ipsec_ops;
             std::optional<LinkMetrics> state_snap;
             bool bgp_closed_event = false;
             bool wake_dialer = false;
@@ -2814,39 +3273,23 @@ private:
                         auto st = slots_[s];
                         if (!st || st->closed.load(std::memory_order_relaxed)) continue;
 
-                        if (st->framing == FramingKind::Noise) {
-                            // Hard key time / record bound.
-                            if (now >= st->hard_rekey_deadline_ns ||
-                                (st->noise && st->noise->hard_record_limit_reached())) {
-                                streams_to_close.push_back(st);
-                                continue;
-                            }
-                            // Soft key time / record bound.
-                            if (now >= st->soft_rekey_deadline_ns ||
-                                (st->noise && st->noise->soft_record_limit_reached())) {
-                                if (spec_.mode == LinkMode::Dial) {
-                                    if (!slot_replace_requested_[s]) {
-                                        slot_replace_requested_[s] = true;
-                                        wake_dialer = true;
-                                    }
-                                } else if (!st->replace_sent) {
-                                    st->replace_sent = true;
-                                    replaces_to_send.push_back(st);
+                        // Hard key time / frame bound.
+                        if (now >= st->hard_rekey_deadline_ns ||
+                            (st->carrier && st->carrier->hard_frame_limit_reached())) {
+                            streams_to_close.push_back(st);
+                            continue;
+                        }
+                        // Soft key time / frame bound.
+                        if (now >= st->soft_rekey_deadline_ns ||
+                            (st->carrier && st->carrier->soft_frame_limit_reached())) {
+                            if (spec_.mode == LinkMode::Dial) {
+                                if (!slot_replace_requested_[s]) {
+                                    slot_replace_requested_[s] = true;
+                                    wake_dialer = true;
                                 }
-                            }
-                        } else if (st->ipsec) {
-                            // Sync DPD RTT when no telemetry PING sample exists yet.
-                            const uint32_t dpd_rtt = st->ipsec->last_dpd_rtt_us();
-                            if (dpd_rtt > 0 && !telemetry && st->srtt_us != dpd_rtt) {
-                                st->srtt_us = dpd_rtt;
-                                recompute_sharing_and_rtt_locked();
-                            }
-                            // Enforce absolute DPD timeout.
-                            if (st->ipsec->has_pending_dpd() &&
-                                (now - st->ipsec->pending_dpd_sent_ns()) >= probe_timeout_ns) {
-                                slot_stalls_.fetch_add(1, std::memory_order_relaxed);
-                                streams_to_close.push_back(st);
-                                continue;
+                            } else if (!st->replace_sent) {
+                                st->replace_sent = true;
+                                replaces_to_send.push_back(st);
                             }
                         }
 
@@ -2857,51 +3300,84 @@ private:
                             continue;
                         }
 
-                        bool want_dpd = false;
-                        bool want_maint = false;
-                        if (st->framing != FramingKind::Noise && now >= st->next_ipsec_maint_ns) {
-                            st->next_ipsec_maint_ns = now + kIpsecMaintenanceIntervalNs;
-                            want_maint = true;
-                        }
+                        const bool is_data_carrier =
+                            (negotiated_count_ == 0) ? (s == 0) : (s >= 1);
+                        const bool need_bootstrap_rtt =
+                            telemetry && is_data_carrier && (st->srtt_us == 0) &&
+                            !st->probe_in_flight;
 
-                        if (now >= st->next_probe_due_ns) {
-                            st->next_probe_due_ns = now + jitter_25pct_ns(probe_interval_ns);
-                            const int64_t cur_rx = st->last_rx_authenticated_ns();
-                            const bool rx_advanced = (cur_rx > st->last_probe_check_rx_ns);
-                            st->last_probe_check_rx_ns = cur_rx;
-
-                            const bool is_data_carrier =
-                                (negotiated_count_ == 0) ? (s == 0) : (s >= 1);
-
-                            if (telemetry && is_data_carrier) {
-                                // Telemetry mode samples data-carrier RTT via 20 PING / 21 PONG.
-                                if (!st->probe_in_flight) {
-                                    const uint64_t tok = ++next_probe_token_;
-                                    st->probe_in_flight = true;
-                                    st->pending_probe_token = tok;
-                                    st->pending_probe_sent_ns = now;
-                                    st->pending_probe_deadline_ns = now + probe_timeout_ns;
-                                    pings_to_send.emplace_back(st, tok);
-                                }
-                            } else if (!rx_advanced) {
-                                // Activity-suppressed liveness check.
-                                if (st->framing == FramingKind::Noise) {
-                                    if (!st->probe_in_flight) {
-                                        const uint64_t tok = ++next_probe_token_;
-                                        st->probe_in_flight = true;
-                                        st->pending_probe_token = tok;
-                                        st->pending_probe_sent_ns = now;
-                                        st->pending_probe_deadline_ns = now + probe_timeout_ns;
-                                        pings_to_send.emplace_back(st, tok);
-                                    }
-                                } else if (st->ipsec && !st->ipsec->has_pending_dpd()) {
-                                    want_dpd = true;
+                        // Wake out of wide `10..30 s` idle cadence immediately when outbound
+                        // payload traffic is queued or initial RTT telemetry is requested.
+                        if (st->idle_cadence_active) {
+                            const int64_t last_enq =
+                                st->last_payload_enqueue_ns.load(std::memory_order_relaxed);
+                            if (last_enq > st->idle_entered_ns || need_bootstrap_rtt) {
+                                st->idle_cadence_active = false;
+                                const int64_t active_due =
+                                    need_bootstrap_rtt
+                                        ? (now + random_range_i64(50 * kMsToNs, 250 * kMsToNs))
+                                        : (now + jitter_25pct_ns(probe_interval_ns));
+                                if (active_due < st->next_probe_due_ns) {
+                                    st->next_probe_due_ns = active_due;
                                 }
                             }
                         }
 
-                        if (want_dpd || want_maint) {
-                            ipsec_ops.emplace_back(st, std::make_pair(want_dpd, want_maint));
+                        if (now >= st->next_probe_due_ns) {
+                            const int64_t cur_rx = st->last_rx_authenticated_ns();
+                            const bool rx_advanced = (cur_rx > st->last_probe_check_rx_ns);
+                            st->last_probe_check_rx_ns = cur_rx;
+
+                            const uint64_t cur_tx_payload =
+                                st->payload_tx_records.load(std::memory_order_relaxed);
+                            const bool tx_advanced =
+                                (cur_tx_payload > st->last_probe_check_payload_tx) ||
+                                (st->atomic_queued_bytes.load(std::memory_order_relaxed) > 0);
+                            st->last_probe_check_payload_tx = cur_tx_payload;
+
+                            bool want_ping = false;
+                            if (rx_advanced) {
+                                // Peer traffic is actively arriving: suppress redundant heartbeats,
+                                // sampling RTT only occasionally when telemetryRouting is active.
+                                st->idle_cadence_active = false;
+                                st->next_probe_due_ns = now + jitter_25pct_ns(probe_interval_ns);
+                                if (telemetry && is_data_carrier &&
+                                    (st->srtt_us == 0 ||
+                                     (tx_advanced && now >= st->next_telemetry_due_ns))) {
+                                    want_ping = true;
+                                    st->next_telemetry_due_ns = now + random_range_i64(
+                                                                          kActiveTelemetryMinNs,
+                                                                          kActiveTelemetryMaxNs);
+                                }
+                            } else if (tx_advanced || need_bootstrap_rtt ||
+                                       cfg_.probe_interval_explicit) {
+                                // Outbound traffic was sent without a peer reply (or explicit
+                                // probeIntervalMs / initial RTT bootstrap): probe immediately.
+                                st->idle_cadence_active = false;
+                                st->next_probe_due_ns = now + jitter_25pct_ns(probe_interval_ns);
+                                want_ping = true;
+                            } else if (!st->idle_cadence_active) {
+                                // Transitioning from active traffic into idle silence: enter
+                                // wide `10..30 s` random-walk idle cadence without an extra ping.
+                                st->idle_cadence_active = true;
+                                st->idle_entered_ns = now;
+                                st->next_probe_due_ns = now + compute_idle_probe_delay_ns(cfg_);
+                            } else {
+                                // Long-lived idle silence: emit one wide-jitter keepalive ping
+                                // and arm the next `10..30 s` random-walk interval.
+                                st->idle_entered_ns = now;
+                                st->next_probe_due_ns = now + compute_idle_probe_delay_ns(cfg_);
+                                want_ping = true;
+                            }
+
+                            if (want_ping && !st->probe_in_flight) {
+                                const uint64_t tok = ++next_probe_token_;
+                                st->probe_in_flight = true;
+                                st->pending_probe_token = tok;
+                                st->pending_probe_sent_ns = now;
+                                st->pending_probe_deadline_ns = now + probe_timeout_ns;
+                                pings_to_send.emplace_back(st, tok);
+                            }
                         }
                     }
                 }
@@ -2920,9 +3396,6 @@ private:
             }
             for (auto& st : replaces_to_send) {
                 (void)st->enqueue_control(kRecordReplace, {});
-            }
-            for (auto& [st, flags] : ipsec_ops) {
-                st->request_dpd_and_maint(flags.first, flags.second);
             }
 
             if (wake_dialer) {
@@ -2955,9 +3428,11 @@ private:
     std::mutex admission_mu_;
     mutable std::mutex mu_;
     bool has_session_{false};
+    bool negotiated_reliability_{false};
     bool ever_had_data_slot_{false};
     std::array<uint8_t, 16> active_sid_{};
     std::string pinned_endpoint_;
+    std::map<std::string, int64_t> endpoint_cooldown_until_ns_;
     uint8_t negotiated_count_{0};
     uint16_t negotiated_mtu_{kDefaultLinkMtu};
     int64_t opening_deadline_ns_{0};
@@ -2965,6 +3440,14 @@ private:
     uint64_t next_probe_token_{0};
     uint64_t next_candidate_id_{0};
     std::vector<CandidateWatch> candidates_;
+
+    struct DisjointSlotGroup {
+        uint64_t key{0};
+        uint32_t used_mask{0};
+        uint8_t primary_slot{0};
+    };
+    std::array<DisjointSlotGroup, 64> disjoint_slot_groups_{};
+    size_t disjoint_slot_cursor_{0};
 
     std::array<std::shared_ptr<SlotStream>, kMaxDataSlots + 1> slots_{};
     std::array<uint64_t, kMaxDataSlots + 1> slot_highest_gen_{};
@@ -2990,6 +3473,10 @@ private:
     std::atomic<uint64_t> tx_queue_drops_{0};
     std::atomic<uint64_t> slot_stalls_{0};
     std::atomic<uint64_t> slot_rebinds_{0};
+    std::atomic<uint64_t> rescued_queue_packets_{0};
+
+    std::unique_ptr<ReliabilitySender> rel_sender_;
+    std::unique_ptr<ReliabilityReceiver> rel_receiver_;
 
     std::mutex cb_mu_;
     PacketSinkFn packet_sink_;
@@ -3021,49 +3508,16 @@ bool validate_nitrogen_link_spec(const LinkSpec& spec,
         return false;
     }
 
-    std::string framing_str = "noise";
-    if (spec.settings.contains("framing")) {
-        if (!spec.settings["framing"].is_string()) {
-            error = prefix + "framing must be a string";
-            return false;
-        }
-        framing_str = spec.settings["framing"].get<std::string>();
-    }
-
-    FramingKind framing = FramingKind::Noise;
-    if (framing_str == "noise") {
-        framing = FramingKind::Noise;
-    } else if (framing_str == "ipsec-tcp") {
-        framing = FramingKind::IpsecTcp;
-    } else if (framing_str == "gm-ipsec-tcp") {
-        framing = FramingKind::GmIpsecTcp;
-    } else if (framing_str == "plain") {
-        error = prefix + "cleartext 'plain' framing is forbidden";
-        return false;
-    } else {
-        error = prefix + "unknown framing '" + framing_str + "'";
-        return false;
-    }
-
     LinkDefaults defs{};
-    if (framing == FramingKind::Noise) {
-        defs.streams = 4;
-        defs.probe_interval_ms = 1000;
-        defs.probe_timeout_ms = 3000;
-        defs.fast_failover_ms = 1500;
-        const uint8_t eff_streams = spec.streams_explicit ? spec.streams : defs.streams;
-        if (eff_streams >= 1) {
-            defs.bgp_keepalive_sec = 3;
-            defs.bgp_hold_time_sec = 9;
-        } else {
-            defs.bgp_keepalive_sec = 60;
-            defs.bgp_hold_time_sec = 180;
-        }
+    defs.streams = 4;
+    defs.probe_interval_ms = 1000;
+    defs.probe_timeout_ms = 3000;
+    defs.fast_failover_ms = 1500;
+    const uint8_t pre_streams = spec.streams_explicit ? spec.streams : defs.streams;
+    if (pre_streams >= 1) {
+        defs.bgp_keepalive_sec = 30;
+        defs.bgp_hold_time_sec = 90;
     } else {
-        defs.streams = 0;
-        defs.probe_interval_ms = 30000;
-        defs.probe_timeout_ms = 90000;
-        defs.fast_failover_ms = 5000;
         defs.bgp_keepalive_sec = 60;
         defs.bgp_hold_time_sec = 180;
     }
@@ -3129,27 +3583,91 @@ bool validate_nitrogen_link_spec(const LinkSpec& spec,
             ? spec.fast_failover_ms
             : defs.fast_failover_ms;
 
+    LinkReliabilityConfig rel_cfg{};
+    if (spec.reliability.has_value()) {
+        if (spec.settings.contains("reliability")) {
+            error = prefix + "cannot specify both top-level reliability and settings.reliability";
+            return false;
+        }
+        rel_cfg = *spec.reliability;
+        if (rel_cfg.mode == LinkReliabilityMode::Off && rel_cfg.enabled) {
+            error = prefix + "reliability cannot enable mode 'off'";
+            return false;
+        }
+        if (rel_cfg.window_ms < 1 || rel_cfg.window_ms > 50 ||
+            rel_cfg.flush_ms < 1 || rel_cfg.flush_ms > 25 ||
+            rel_cfg.flush_ms > rel_cfg.window_ms ||
+            rel_cfg.jitter_buffer_ms > 20 ||
+            rel_cfg.jitter_buffer_ms > rel_cfg.window_ms ||
+            rel_cfg.data_shards < 2 || rel_cfg.data_shards > kMaxFecDataShards ||
+            rel_cfg.parity_shards < 1 || rel_cfg.parity_shards > kMaxFecParityShards ||
+            rel_cfg.small_packet_bytes > 1500) {
+            error = prefix + "reliability parameters out of range";
+            return false;
+        }
+    } else if (spec.settings.contains("reliability")) {
+        if (!parse_reliability_json_object(spec.name, spec.settings["reliability"], rel_cfg,
+                                           error)) {
+            return false;
+        }
+    }
+
+    std::vector<AllowCidrRule> allow_cidrs;
+    const bool has_top_allow = !spec.allow_from.empty();
+    const bool has_set_allow = spec.settings.contains("allowFrom");
+    if (has_top_allow && has_set_allow) {
+        error = prefix + "cannot specify both top-level allowFrom and settings.allowFrom";
+        return false;
+    }
+    if ((has_top_allow || has_set_allow) && spec.mode != LinkMode::Listen) {
+        error = prefix + "allowFrom is only valid on listen links";
+        return false;
+    }
+    if (has_top_allow) {
+        for (const auto& s : spec.allow_from) {
+            AllowCidrRule c{};
+            if (!parse_allow_from_cidr(s, c)) {
+                error = prefix + "invalid allowFrom entry '" + s + "'";
+                return false;
+            }
+            allow_cidrs.push_back(c);
+        }
+    } else if (has_set_allow) {
+        const auto& ja = spec.settings["allowFrom"];
+        if (!ja.is_array() || ja.empty()) {
+            error = prefix + "allowFrom must be a non-empty array of IP/CIDR strings";
+            return false;
+        }
+        for (const auto& item : ja) {
+            if (!item.is_string()) {
+                error = prefix + "allowFrom entry must be a string";
+                return false;
+            }
+            AllowCidrRule c{};
+            if (!parse_allow_from_cidr(item.get<std::string>(), c)) {
+                error = prefix + "invalid allowFrom entry '" + item.get<std::string>() + "'";
+                return false;
+            }
+            allow_cidrs.push_back(c);
+        }
+    }
+
     ValidatedNitrogenConfig local_cfg;
     ValidatedNitrogenConfig& dst = (parsed_out != nullptr) ? *parsed_out : local_cfg;
-    dst.framing = framing;
     dst.defaults = defs;
     dst.effective_streams = eff_streams;
     dst.mtu = eff_mtu;
     dst.probe_interval_ms = eff_probe_interval;
+    dst.probe_interval_explicit = (spec.probe_interval_ms != 0);
     dst.probe_timeout_ms = eff_probe_timeout;
     dst.fast_failover_ms = eff_failover;
+    dst.allow_from_cidrs = std::move(allow_cidrs);
+    dst.reliability = rel_cfg;
 
     const bool load_files = (parsed_out != nullptr);
-    if (framing == FramingKind::Noise) {
-        if (!parse_and_validate_noise_settings(spec.name, spec.settings, dst.noise, error,
-                                               load_files)) {
-            return false;
-        }
-    } else {
-        if (!parse_and_validate_ipsec_settings(spec.name, spec.settings, dst.ipsec, error,
-                                               load_files)) {
-            return false;
-        }
+    if (!parse_and_validate_carrier_settings(spec.name, spec.via.has_value(), spec.settings,
+                                             dst.carrier, error, load_files)) {
+        return false;
     }
     return true;
 }

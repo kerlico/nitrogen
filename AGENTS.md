@@ -1,6 +1,6 @@
 # kerlico/nitrogen
 
-Authenticated router-to-router peer links (`PeerLink` and `BgpByteChannel`) for Kerlico: native Noise (`Noise_IK` / `Noise_IKpsk2`), enterprise RFC 9329 IKEv2/ESP over TCP (`ipsec-tcp`), and ShangMi `GM/T 0022-2023` IKEv2/ESP over TCP (`gm-ipsec-tcp`). Part of the Kerlico server; see https://github.com/kerlico/kerlico. This repository owns exactly one protocol: everything under `src/` and `tests/` plus its private `third_party/`.
+Authenticated router-to-router TCP peer links (`PeerLink` and `BgpByteChannel`) for Kerlico: 1-RTT pre-authenticated ephemeral-X25519 PFS handshake (`PSK` and/or static `X25519` key pinning) with sanitized printable-ASCII preambles and outer suffixes, `AES-256-GCM` / `ChaCha20-Poly1305` batch record framing with ChaCha20-masked 24-bit headers, per-session keyed `15-to-17` hybrid low-entropy wire encoding (`popcount < 3.35`, full 256-byte support, 1-byte-granularity frame lengths, zero TLS/SNI/HTTP headers), multi-stream TCP striping, and optional `5 ms` `GF(2^8)` Cauchy Reed-Solomon FEC + small-packet duplication. Part of the Kerlico server; see https://github.com/kerlico/kerlico. This repository owns exactly one protocol: everything under `src/` and `tests/`.
 
 ## Read first
 
@@ -16,7 +16,7 @@ Authenticated router-to-router peer links (`PeerLink` and `BgpByteChannel`) for 
 - `src/module.cpp` is the only entry point: it defines `kerlico::modules::nitrogen()` (`validate_link` and `make_link`) and owns top-level link JSON validation. The server reaches this protocol in no other way.
 - Nitrogen owns stream authentication, transport encryption, slot scheduling, liveness probes, and the `64 KiB` reliable BGP continuity ring; it never parses BGP messages or owns the routing table.
 - Secret keys, preshared keys, private scalars, and secret file paths never appear in logs, the API, or error messages.
-- `third_party/gmssl` is compiled privately with hidden symbol visibility so zero symbols collide with BoringSSL `kerlico-crypto`.
+- All cryptographic primitives come from BoringSSL `kerlico-crypto` (`X25519`, `HKDF-SHA256`, `AES-256-GCM`, `ChaCha20-Poly1305`, `CRYPTO_chacha_20`).
 - A design change updates `docs/design.md` in the same change. All docs, comments, and commit messages are in English, with mermaid diagrams for structure and flow.
 - `cmake/KerlicoSdk.cmake` is a byte-identical copy of the main repo's `sdk/cmake/KerlicoSdk.cmake`; do not edit it here.
 

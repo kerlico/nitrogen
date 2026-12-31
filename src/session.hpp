@@ -2,11 +2,11 @@
 
 /// Nitrogen authenticated peer-link session layer (`PeerLink` and
 /// `BgpByteChannel`), multiplexing the `64 KiB` continuous BGP byte stream and
-/// IPv4/IPv6 packets over `noise`, `ipsec-tcp`, or `gm-ipsec-tcp`.
+/// IPv4/IPv6 packets over the unified low-entropy polymorphic TCP carrier.
 
-#include "ipsec.hpp"
+#include "carrier.hpp"
 #include "kerlico/module/module.hpp"
-#include "noise.hpp"
+#include "reliability.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -14,7 +14,7 @@
 
 namespace kerlico::nitrogen {
 
-// Logical Nitrogen session record kinds (hexadecimal wire codes).
+// Logical Nitrogen session record kinds (0x00 is reserved for kRecordPadEnd).
 inline constexpr uint8_t kRecordOpen = 0x01;
 inline constexpr uint8_t kRecordOpenOk = 0x02;
 inline constexpr uint8_t kRecordAttach = 0x03;
@@ -33,32 +33,39 @@ inline constexpr uint16_t kDefaultLinkMtu = 1360;
 inline constexpr uint16_t kMaxLinkMtu = 9000;
 inline constexpr size_t kBgpTxRingCapacity = 65536;        // 64 KiB unacknowledged BGP ring
 inline constexpr size_t kBgpRxQueueCapacity = 262144;      // 256 KiB bounded RX queue
-inline constexpr size_t kMaxBgpRecordPayload = 16375;      // 1B kind + 8B offset + 16375B = 16384B
+inline constexpr size_t kMaxBgpRecordPayload = 16375;      // 8B offset + 16375B = 16383B
 inline constexpr size_t kMaxPendingHandshakes = 32;        // per listener
 
-enum class FramingKind : uint8_t {
-    Noise = 0,
-    IpsecTcp = 1,
-    GmIpsecTcp = 2,
+struct AllowCidrRule {
+    uint8_t family{0};  // 4 or 6
+    uint8_t prefix{0};
+    std::array<uint8_t, 16> net{};
+    std::array<uint8_t, 16> mask{};
+
+    bool matches(uint8_t peer_family, const uint8_t* peer_bytes) const noexcept {
+        if (family != peer_family) return false;
+        const size_t n = (family == 4) ? 4 : 16;
+        for (size_t i = 0; i < n; ++i) {
+            if ((peer_bytes[i] & mask[i]) != net[i]) return false;
+        }
+        return true;
+    }
 };
 
 struct ValidatedNitrogenConfig {
-    FramingKind framing{FramingKind::Noise};
     LinkDefaults defaults{};
     uint8_t effective_streams{4};
     uint16_t mtu{kDefaultLinkMtu};
     uint32_t probe_interval_ms{1000};
+    bool probe_interval_explicit{false};
     uint32_t probe_timeout_ms{3000};
     uint32_t fast_failover_ms{1500};
-    NoiseLinkConfig noise{};
-    IpsecLinkConfig ipsec{};
+    std::vector<AllowCidrRule> allow_from_cidrs;
+    LinkReliabilityConfig reliability{};
+    CarrierLinkConfig carrier{};
 
-    std::array<uint8_t, 16> link_id() const noexcept {
-        return framing == FramingKind::Noise ? noise.link_id : ipsec.link_id;
-    }
-    uint32_t rekey_seconds() const noexcept {
-        return framing == FramingKind::Noise ? noise.rekey_seconds : ipsec.rekey_seconds;
-    }
+    std::array<uint8_t, 16> link_id() const noexcept { return carrier.link_id; }
+    uint32_t rekey_seconds() const noexcept { return carrier.rekey_seconds; }
 };
 
 /// Pure validator for `ProtocolModule::validate_link`. Populates `defaults_out`
