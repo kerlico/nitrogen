@@ -1,9 +1,13 @@
 #include "gm_crypto.hpp"
+#include "kerlico/bgp/bgp.hpp"
 #include "kerlico/ip_stack/ip_stack.hpp"
 #include "kerlico/module/module.hpp"
 #include "kerlico/outbound/outbound.hpp"
+#include "kerlico/outbound/p2p_assist.hpp"
+#include "kerlico/server/server.hpp"
 
 #include <openssl/base64.h>
+#include <openssl/curve25519.h>
 #include <openssl/rand.h>
 
 #ifdef NDEBUG
@@ -331,12 +335,352 @@ void test_gm_ipsec_tcp_dual_key_and_ca_peer_links() {
     ::unlink(f_be.c_str());
 }
 
+/// Full 3-Server E2E scenario:
+/// - Public Upstream Server `U` (AS 65100) runs `p2pAssist` (`enabled: true`) and listens for
+///   outbound `nitrogen` connections from two NAT1 servers `A` (AS 65201) and `B` (AS 65202).
+/// - Both `A` and `B` treat `U` as their BGP Upstream Provider (`localRole: "customer"`, LP=50).
+/// - `A` (`mode: "dial"`, zero static peer address/port) and `B` (`mode: "listen"`, ephemeral
+///   port `0`) also configure an opt-in P2P lateral BGP Peer link (`localRole: "peer"`, LP=100)
+///   assisted by `U`!
+/// - Verifies that `A` and `B` punch a direct multi-stream (`streams: 2`) `nitrogen` session,
+///   establish MP-BGP lateral peering (`LP 100 > Provider LP 50`), and forward IPv4/IPv6 overlay
+///   packets directly `A <-> B` without traversing `U`!
+void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
+    auto gen_x25519 = [](std::string& priv_path_out, std::string& pub_b64_out,
+                         const char* suffix) {
+        std::array<uint8_t, 32> priv{}, pub{};
+        uint8_t pub_raw[32]{}, priv_raw[32]{};
+        X25519_keypair(pub_raw, priv_raw);
+        std::memcpy(priv.data(), priv_raw, 32);
+        std::memcpy(pub.data(), pub_raw, 32);
+        const std::string p =
+            std::string("/tmp/n2_p2p_") + suffix + "_" + std::to_string(::getpid()) + ".key";
+        priv_path_out = write_secret_file(p, b64_encode(priv) + "\n");
+        pub_b64_out = b64_encode(pub);
+    };
+
+    std::string fk_u, pk_u, fk_a, pk_a, fk_b, pk_b;
+    gen_x25519(fk_u, pk_u, "u");
+    gen_x25519(fk_a, pk_a, "a");
+    gen_x25519(fk_b, pk_b, "b");
+
+    std::array<uint8_t, 32> assist_secret{};
+    RAND_bytes(assist_secret.data(), assist_secret.size());
+    const std::string f_assist = write_secret_file(
+        "/tmp/n2_p2p_assist_" + std::to_string(::getpid()) + ".key",
+        b64_encode(assist_secret) + "\n");
+
+    const uint16_t u_port_for_a = pick_free_tcp_port();
+    uint16_t u_port_for_b = pick_free_tcp_port();
+    while (u_port_for_b == u_port_for_a) u_port_for_b = pick_free_tcp_port();
+    uint16_t u_assist_port = pick_free_tcp_port();
+    while (u_assist_port == u_port_for_a || u_assist_port == u_port_for_b) {
+        u_assist_port = pick_free_tcp_port();
+    }
+
+    ModuleRegistry reg;
+    reg.add(modules::nitrogen());
+
+    auto tun_u = std::make_shared<bgp::MemoryTunDevice>("tun-u", 1360);
+    auto tun_a = std::make_shared<bgp::MemoryTunDevice>("tun-a", 1360);
+    auto tun_b = std::make_shared<bgp::MemoryTunDevice>("tun-b", 1360);
+
+    Server srv_u(reg);
+    Server srv_a(reg);
+    Server srv_b(reg);
+
+    bgp::OverlayRouter::Options opt_u, opt_a, opt_b;
+    opt_u.custom_tun = tun_u;
+    opt_a.custom_tun = tun_a;
+    opt_b.custom_tun = tun_b;
+    srv_u.set_overlay_options(opt_u);
+    srv_a.set_overlay_options(opt_a);
+    srv_b.set_overlay_options(opt_b);
+
+    const json cfg_u = {
+        {"inbounds", json::array()},
+        {"p2pAssist", {
+            {"enabled", true},
+            {"listen", "127.0.0.1"},
+            {"port", u_assist_port},
+            {"secretFile", f_assist},
+        }},
+        {"links", {
+            {"from-a", {
+                {"protocol", "nitrogen"},
+                {"mode", "listen"},
+                {"listen", "127.0.0.1"},
+                {"port", u_port_for_a},
+                {"streams", 1},
+                {"settings", {
+                    {"framing", "noise"},
+                    {"linkId", "11111111111111111111111111111111"},
+                    {"privateKeyFile", fk_u},
+                    {"peerPublicKey", pk_a},
+                }},
+            }},
+            {"from-b", {
+                {"protocol", "nitrogen"},
+                {"mode", "listen"},
+                {"listen", "127.0.0.1"},
+                {"port", u_port_for_b},
+                {"streams", 1},
+                {"settings", {
+                    {"framing", "noise"},
+                    {"linkId", "22222222222222222222222222222222"},
+                    {"privateKeyFile", fk_u},
+                    {"peerPublicKey", pk_b},
+                }},
+            }},
+        }},
+        {"bgp", {
+            {"asn", 65100},
+            {"routerId", "10.100.0.1"},
+            {"tun", {{"enabled", true}, {"addresses", {"10.100.0.1/24"}}}},
+            {"networks", {"10.100.0.0/24"}},
+            {"neighbors", {
+                {
+                    {"link", "from-a"},
+                    {"remoteAsn", 65201},
+                    {"localRole", "provider"},
+                    {"strictRole", true},
+                    {"allowInPrefixes", {"10.88.1.0/24"}},
+                    {"allowOutPrefixes", {"10.100.0.0/24", "10.88.2.0/24"}},
+                },
+                {
+                    {"link", "from-b"},
+                    {"remoteAsn", 65202},
+                    {"localRole", "provider"},
+                    {"strictRole", true},
+                    {"allowInPrefixes", {"10.88.2.0/24"}},
+                    {"allowOutPrefixes", {"10.100.0.0/24", "10.88.1.0/24"}},
+                },
+            }},
+        }},
+    };
+
+    const json cfg_a = {
+        {"inbounds", json::array()},
+        {"dns", {
+            {"hosts", {
+                {"assist.ddns.kerlico.test", {"127.0.0.1"}},
+                {"peer-b.ddns.kerlico.test", {"::1", "127.0.0.1"}},
+            }},
+        }},
+        {"links", {
+            {"to-upstream", {
+                {"protocol", "nitrogen"},
+                {"mode", "dial"},
+                {"address", "127.0.0.1"},
+                {"port", u_port_for_a},
+                {"streams", 1},
+                {"settings", {
+                    {"framing", "noise"},
+                    {"linkId", "11111111111111111111111111111111"},
+                    {"privateKeyFile", fk_a},
+                    {"peerPublicKey", pk_u},
+                }},
+            }},
+            {"p2p-peer-b", {
+                {"protocol", "nitrogen"},
+                {"mode", "dial"},
+                {"streams", 2},
+                {"settings", {
+                    {"framing", "noise"},
+                    {"linkId", "33333333333333333333333333333333"},
+                    {"privateKeyFile", fk_a},
+                    {"peerPublicKey", pk_b},
+                }},
+                {"p2p", {
+                    {"assistAddress", "assist.ddns.kerlico.test"},
+                    {"assistPort", u_assist_port},
+                    {"secretFile", f_assist},
+                    {"bindAddress", "127.0.0.1"},
+                    {"enableIpv6", true},
+                }},
+            }},
+        }},
+        {"bgp", {
+            {"asn", 65201},
+            {"routerId", "10.88.1.1"},
+            {"tun", {{"enabled", true}, {"addresses", {"10.88.1.1/24", "fd88:1::1/64"}}}},
+            {"networks", {"10.88.1.0/24", "fd88:1::/64"}},
+            {"neighbors", {
+                {
+                    {"link", "to-upstream"},
+                    {"remoteAsn", 65100},
+                    {"localRole", "customer"},
+                    {"strictRole", true},
+                    {"allowInPrefixes", {"10.100.0.0/24", "10.88.2.0/24"}},
+                    {"allowOutPrefixes", {"10.88.1.0/24"}},
+                },
+                {
+                    {"link", "p2p-peer-b"},
+                    {"remoteAsn", 65202},
+                    {"localRole", "peer"},
+                    {"strictRole", true},
+                    {"allowInPrefixes", {"10.88.2.0/24", "fd88:2::/64"}},
+                    {"allowOutPrefixes", {"10.88.1.0/24", "fd88:1::/64"}},
+                },
+            }},
+        }},
+    };
+
+    const uint16_t b_p2p_port = pick_free_tcp_port();
+    const json cfg_b = {
+        {"inbounds", json::array()},
+        {"dns", {
+            {"hosts", {
+                {"assist.ddns.kerlico.test", {"127.0.0.1"}},
+            }},
+        }},
+        {"links", {
+            {"to-upstream", {
+                {"protocol", "nitrogen"},
+                {"mode", "dial"},
+                {"address", "127.0.0.1"},
+                {"port", u_port_for_b},
+                {"streams", 1},
+                {"settings", {
+                    {"framing", "noise"},
+                    {"linkId", "22222222222222222222222222222222"},
+                    {"privateKeyFile", fk_b},
+                    {"peerPublicKey", pk_u},
+                }},
+            }},
+            {"p2p-peer-a", {
+                {"protocol", "nitrogen"},
+                {"mode", "listen"},
+                {"streams", 2},
+                {"settings", {
+                    {"framing", "noise"},
+                    {"linkId", "33333333333333333333333333333333"},
+                    {"privateKeyFile", fk_b},
+                    {"peerPublicKey", pk_a},
+                }},
+                {"p2p", {
+                    {"assistAddress", "assist.ddns.kerlico.test"},
+                    {"assistPort", u_assist_port},
+                    {"secretFile", f_assist},
+                    {"bindAddress", "127.0.0.1"},
+                    {"bindPort", b_p2p_port},
+                    {"enableIpv6", true},
+                    {"mappedEndpoints", {"peer-b.ddns.kerlico.test:" + std::to_string(b_p2p_port)}},
+                }},
+            }},
+        }},
+        {"bgp", {
+            {"asn", 65202},
+            {"routerId", "10.88.2.1"},
+            {"tun", {{"enabled", true}, {"addresses", {"10.88.2.1/24", "fd88:2::1/64"}}}},
+            {"networks", {"10.88.2.0/24", "fd88:2::/64"}},
+            {"neighbors", {
+                {
+                    {"link", "to-upstream"},
+                    {"remoteAsn", 65100},
+                    {"localRole", "customer"},
+                    {"strictRole", true},
+                    {"allowInPrefixes", {"10.100.0.0/24", "10.88.1.0/24"}},
+                    {"allowOutPrefixes", {"10.88.2.0/24"}},
+                },
+                {
+                    {"link", "p2p-peer-a"},
+                    {"remoteAsn", 65201},
+                    {"localRole", "peer"},
+                    {"strictRole", true},
+                    {"allowInPrefixes", {"10.88.1.0/24", "fd88:1::/64"}},
+                    {"allowOutPrefixes", {"10.88.2.0/24", "fd88:2::/64"}},
+                },
+            }},
+        }},
+    };
+
+    std::string err;
+    assert(srv_u.run(cfg_u.dump(), err));
+    assert(srv_b.run(cfg_b.dump(), err));
+    assert(srv_a.run(cfg_a.dump(), err));
+
+    // Wait for A and B to punch all 3 TCP streams (`slot 0` + 2 data slots), establish lateral
+    // Peer BGP (`localPref = 100 > Provider 50`), and select `p2p-peer-b` / `p2p-peer-a`!
+    const auto target_b_v4 = *ip_stack::IpCidr::parse("10.88.2.0/24");
+    const auto target_a_v6 = *ip_stack::IpCidr::parse("fd88:1::/64");
+    assert(wait_until([&]() {
+        auto link_ab = srv_a.peer_link("p2p-peer-b");
+        if (!link_ab || link_ab->metrics().state != LinkHealthState::Ready ||
+            link_ab->metrics().active_data_slots != 2) {
+            return false;
+        }
+        bool a_direct = false;
+        for (const auto& e : srv_a.overlay_router()->engine()->loc_rib_snapshot()) {
+            if (e.prefix == target_b_v4 && e.egress_link == "p2p-peer-b" &&
+                e.local_pref == 100) {
+                a_direct = true;
+            }
+        }
+        bool b_direct = false;
+        for (const auto& e : srv_b.overlay_router()->engine()->loc_rib_snapshot()) {
+            if (e.prefix == target_a_v6 && e.egress_link == "p2p-peer-a" &&
+                e.local_pref == 100) {
+                b_direct = true;
+            }
+        }
+        return a_direct && b_direct;
+    }, 8000));
+
+    // Verify `U`'s IPv4-only P2P broker paired all 3 streams (`slot 0` + 2 data slots), native
+    // IPv6 (`[::1]`) + DDNS `mappedEndpoints` won Happy-Eyeballs selection when IPv6 loopback is
+    // available, AND `U`'s transit router carries ZERO packets when `A` and `B` exchange IPv4 &
+    // IPv6 overlay packets directly!
+    assert(srv_u.p2p_assist_server()->stats().pairs_matched >= 3);
+    {
+        int probe_v6 = ::socket(AF_INET6, SOCK_STREAM, 0);
+        if (probe_v6 >= 0) {
+            ::close(probe_v6);
+            assert(srv_a.p2p_coordinator("p2p-peer-b")->stats().ipv6_succeeded >= 3);
+            assert(srv_b.p2p_coordinator("p2p-peer-a")->stats().ipv6_succeeded >= 3);
+        }
+    }
+    const uint64_t u_forwarded_before = srv_u.overlay_router()->fib_router().stats().forwarded_to_peer;
+
+    const std::string payload = "direct-nat1-p2p-nitrogen-overlay-payload";
+    auto pkt_a_to_b = ip_stack::build_udp_ip_packet(
+        *ip_stack::IpAddr::parse("10.88.1.10"), 5000,
+        *ip_stack::IpAddr::parse("10.88.2.20"), 6000,
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), 101);
+    auto pkt_b_to_a_v6 = ip_stack::build_udp_ip_packet(
+        *ip_stack::IpAddr::parse("fd88:2::20"), 6000,
+        *ip_stack::IpAddr::parse("fd88:1::10"), 5000,
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), 102);
+
+    tun_a->inject_from_host(pkt_a_to_b);
+    tun_b->inject_from_host(pkt_b_to_a_v6);
+
+    std::optional<std::vector<uint8_t>> rx_on_b;
+    std::optional<std::vector<uint8_t>> rx_on_a;
+    assert(wait_until([&]() {
+        if (!rx_on_b.has_value()) rx_on_b = tun_b->pop_to_host();
+        if (!rx_on_a.has_value()) rx_on_a = tun_a->pop_to_host();
+        return rx_on_b.has_value() && rx_on_a.has_value();
+    }));
+    assert(srv_u.overlay_router()->fib_router().stats().forwarded_to_peer == u_forwarded_before);
+
+    srv_a.stop();
+    srv_b.stop();
+    srv_u.stop();
+
+    ::unlink(fk_u.c_str());
+    ::unlink(fk_a.c_str());
+    ::unlink(fk_b.c_str());
+    ::unlink(f_assist.c_str());
+}
+
 }  // namespace
 
 int main() {
     const size_t baseline_fds = count_open_fds();
     test_ipsec_tcp_single_stream_peer_link();
     test_gm_ipsec_tcp_dual_key_and_ca_peer_links();
+    test_upstream_assisted_nat1_p2p_lateral_bgp_peering();
     assert(count_open_fds() == baseline_fds);
     return 0;
 }

@@ -164,9 +164,10 @@ Top-level `links.<name>` fields consumed by `nitrogen`:
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `mode` | string | required | `"dial"` or `"listen"` |
-| `address` / `listen` | string | required | Dial target host/IP or literal listener IP (`via` forbidden on `"listen"`) |
-| `port` | number | required | `1..65535` (conventionally `4500` for `ipsec-tcp` and `gm-ipsec-tcp`) |
+| `address` / `listen` | string | required unless `p2p` enabled | Dial target host/IP or literal listener IP (`via` forbidden on `"listen"` and `"p2p"`; optional when `p2p` discovers peer endpoints dynamically) |
+| `port` | number | required unless `p2p` enabled | `1..65535` (`0` or omitted allowed when opt-in `p2p` hole punching is enabled; conventionally `4500` for `ipsec-tcp` and `gm-ipsec-tcp`) |
 | `via` | string | — | Optional `"landing"` or `"landing:<name>"` (`"dial"` only; landing endpoint is pinned per active session) |
+| `p2p` | object | — | Optional opt-in upstream-assisted dual-stack IPv6 / NAT1 / DDNS Simultaneous-Open P2P hole-punching config (`assistAddress`, `assistPort`, `secretFile`, `rendezvousId` or `settings.linkId`, optional `enableIpv6`, `bindAddress`, `bindPort`, `bindAddressV6`, `bindPortV6`, `mappedEndpoints`, `punchTimeoutMs`, `maxFailures`, `cooldownMs`, `directFallback`); supplies connected streams via `LinkSpec::dial` and `LinkSpec::accept` |
 | `streams` | number | `4` (`noise`), `0` (IPsec) | `0` multiplexes one TCP stream; `1..16` opens `slot = 0` + `streams` data slots (`50..250 ms` dial pacing on IPsec) |
 | `mtu` | number | `1360` | Inner IP MTU in `1280..9000`; negotiated to `min(dialer, listener)` |
 | `probeIntervalMs` | number | `1000` (`noise`), `30000` (IPsec) | Jittered `±25%` per arm; must be `> 0` |
@@ -206,6 +207,7 @@ Default BGP timers returned via `LinkDefaults`: `keepaliveSec = 3, holdTimeSec =
 |---|---|
 | `nitrogen_noise_and_session` | Deterministic worked wire vector (`handshake_hash`, `OPEN`, `OPEN_OK`, `PING`, `1,379`-byte `05 61` IP record), all 4 `IK`/`IKpsk2` x `ChaChaPoly`/`AESGCM` suites, AD tamper and pin/PSK mismatch rejection, short-write ciphertext retention, `0600` secret file permission/canonical-Base64/redaction checks, `LinkDefaults`, `64 KiB`+`120 KiB` BGP streaming, IPv4/IPv6 fragment & extension-header striping, hitless `slot = 0` key rotation preserving `session_epoch()`, landing endpoint pinning, `telemetryRouting` RTT sampling, `streams: 0` single-connection multiplexing, and pre/post-`stop()` descriptor parity |
 | `nitrogen_ipsec` | RFC 9329 `IKETCP` framing, RFC 7296 IKEv2 (`AES-256-GCM`, `ChaCha20-Poly1305`, `P-256`, `X25519`), PSK / Ed25519 / X.509 CA authentication, RFC 7383 `SKF` encrypted fragmentation, `GM/T 0022-2023` ShangMi (`sm2p256v1`, `HMAC-SM3`, `SM4-GCM`, `SM4-CBC`), external `GM/T 0015` dual-cert PKI and deterministic direct-key synthesis, RFC 4303 direct tunnel-mode ESP (`NextHdr` `4`, `41`, `59`, `253` padding), in-band `CREATE_CHILD_SA` Child/IKE SA rekeying, and RFC 7296 §2.4 `INFORMATIONAL` DPD |
+| `nitrogen_link_e2e` | End-to-end single-stream `ipsec-tcp`, multi-stream dual-key `gm-ipsec-tcp`, and 3-server upstream-assisted NAT1 P2P hole-punched `noise` lateral BGP peering (`p2pAssist` + `links.<name>.p2p`) with direct peer-to-peer IPv4/IPv6 overlay forwarding and descriptor parity |
 
 ## 10. Performance
 
