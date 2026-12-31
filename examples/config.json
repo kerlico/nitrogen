@@ -1,0 +1,55 @@
+{
+  "inbounds": [],
+  "links": {
+    "from-beijing": {
+      "protocol": "nitrogen",
+      "mode": "listen",
+      "listen": "0.0.0.0",
+      "port": 4500,
+      "settings": {
+        "framing": "ipsec-tcp",
+        "linkId": "11223344556677889900aabbccddeeff",
+        "cipher": "aes-256-gcm",
+        "pskFile": "/etc/kerlico/keys/bj-sh.psk",
+        "localId": "10.2.0.1",
+        "peerId": "10.1.0.1"
+      }
+    },
+    "to-tokyo": {
+      "protocol": "nitrogen",
+      "mode": "dial",
+      "address": "127.0.0.1",
+      "port": 14500,
+      "streams": 4,
+      "settings": {
+        "framing": "noise",
+        "linkId": "00112233445566778899aabbccddeeff",
+        "privateKeyFile": "/etc/kerlico/keys/b.key",
+        "peerPublicKey": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=",
+        "cipher": "chacha20-poly1305"
+      }
+    }
+  },
+  "bgp": {
+    "asn": 65002,
+    "routerId": "10.2.0.1",
+    "tun": {
+      "enabled": false,
+      "mtu": 1360
+    },
+    "neighbors": [
+      {
+        "link": "from-beijing",
+        "remoteAsn": 65001,
+        "allowInPrefixes": ["10.1.0.0/16"],
+        "allowOutPrefixes": ["10.2.0.0/16", "10.3.0.0/16"]
+      },
+      {
+        "link": "to-tokyo",
+        "remoteAsn": 65003,
+        "allowInPrefixes": ["10.3.0.0/16"],
+        "allowOutPrefixes": ["10.1.0.0/16", "10.2.0.0/16"]
+      }
+    ]
+  }
+}
