@@ -1,0 +1,318 @@
+#pragma once
+
+/// Unified Nitrogen low-entropy polymorphic TCP carrier:
+/// - 1-RTT ephemeral-X25519 PFS handshake (`M1 -> M2`) pre-authenticated under
+///   pinned X25519 static keys and/or a 32-byte PSK (`K_root`), using a
+///   12-byte sanitized printable-ASCII preamble salt (`preamble[12]`) to derive
+///   a fresh per-connection `15-to-17` `LowEntropyTable`, ChaCha20-masked
+///   24-bit frame header, 1-byte-granularity printable-ASCII outer suffix
+///   (`36..99` B), back-to-back initial TCP write segmentation, `±300 s`
+///   timestamp + two-epoch `4096`-slot `nonce_i` anti-replay cache, and
+///   zero-response tarpit draining against invalid probes.
+/// - Batched AEAD data frames (`AES-256-GCM` default or `ChaCha20-Poly1305`)
+///   packing multiple queued sub-records up to `16,432` B per seal, masking a
+///   24-bit header (`plain_len` + `outer_suffix_len` + check nibble) via a
+///   ChaCha20 keystream, encoding bodies through a session-keyed `15-to-17`
+///   aperiodic codec (`popcount < 3.35`, full 256-byte support), and appending
+///   1-byte-granularity outer printable-ASCII suffixes so wire lengths carry
+///   zero mod-8 or mod-17 alignment bias.
+
+#include "kerlico/outbound/outbound.hpp"
+#include "low_entropy.hpp"
+
+#include <nlohmann/json.hpp>
+#include <openssl/aead.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace kerlico::nitrogen {
+
+inline constexpr size_t kCarrierKeyBytes = 32;
+inline constexpr size_t kCarrierTagBytes = 16;
+inline constexpr size_t kCarrierHeaderBytes = 3;
+inline constexpr size_t kCarrierPreambleBytes = 12;
+inline constexpr size_t kCarrierLinkIdBytes = 16;
+inline constexpr size_t kCarrierHandshakeNonceBytes = 16;
+inline constexpr uint8_t kRecordPadEnd = 0x00;
+
+// `16,436 + 3 (hdr) + 16 (tag) = 16,455 = 15 * 1,097` (`18,649` body + `0..31` suffix wire B).
+inline constexpr size_t kCarrierMinPlaintextBytes = 3;
+inline constexpr size_t kCarrierMaxPlaintextBytes = 16436;
+inline constexpr size_t kCarrierMaxSubRecordBodyBytes = 16383;
+inline constexpr size_t kCarrierMaxOuterSuffixBytes = 31;
+inline constexpr uint64_t kCarrierSoftFrameLimit = (1ULL << 23);
+inline constexpr uint64_t kCarrierHardFrameLimit = (1ULL << 24);
+inline constexpr int64_t kCarrierReplayWindowSec = 300;
+
+enum class CarrierCipher : uint8_t {
+    Aes256Gcm = 0,
+    ChaCha20Poly1305 = 1,
+};
+
+struct LogicalRecordView {
+    uint8_t kind{0};
+    std::span<const uint8_t> body{};
+};
+
+struct DecodedLogicalRecord {
+    uint8_t kind{0};
+    std::vector<uint8_t> body;
+};
+
+/// Parses a 32-digit hexadecimal `linkId` into 16 raw bytes.
+bool parse_link_id_hex(std::string_view hex,
+                       std::array<uint8_t, kCarrierLinkIdBytes>& out) noexcept;
+
+/// Decodes a canonical padded RFC 4648 Base64 32-byte value (44 chars).
+bool decode_canonical_base64_32(std::string_view text,
+                                std::array<uint8_t, kCarrierKeyBytes>& out) noexcept;
+
+/// Encodes 32 raw bytes as canonical 44-character padded RFC 4648 Base64.
+std::string encode_base64_32(const std::array<uint8_t, kCarrierKeyBytes>& bytes);
+
+/// Loads a 32-byte secret from a permission-checked `0600` regular file without
+/// exposing secret contents or file paths in `error`.
+bool load_secret_key_file_32(const std::string& link_name,
+                             const char* field_name,
+                             const std::string& path,
+                             std::array<uint8_t, kCarrierKeyBytes>& out,
+                             std::string& error);
+
+/// Derives an X25519 public key from a 32-byte private key scalar.
+void derive_x25519_public(const std::array<uint8_t, kCarrierKeyBytes>& private_key,
+                          std::array<uint8_t, kCarrierKeyBytes>& public_out) noexcept;
+
+/// Bounded two-epoch (`2 x 4096` x 16 B) initiator-nonce anti-replay cache shared
+/// across listener handshakes on one link.
+class CarrierReplayCache {
+public:
+    static constexpr size_t kBucketCapacity = 4096;
+
+    /// Returns `true` and records `nonce` if `ts_sec` is within `±kCarrierReplayWindowSec`
+    /// of `now_sec` and `nonce` has not been seen; returns `false` on stale or replayed M1.
+    bool check_and_insert(const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
+                          int64_t ts_sec,
+                          int64_t now_sec);
+
+private:
+    std::mutex mu_;
+    int64_t current_bucket_id_{0};
+    std::vector<std::array<uint8_t, kCarrierHandshakeNonceBytes>> curr_bucket_;
+    std::vector<std::array<uint8_t, kCarrierHandshakeNonceBytes>> prev_bucket_;
+};
+
+struct CarrierLinkConfig {
+    CarrierCipher cipher{CarrierCipher::Aes256Gcm};
+    std::array<uint8_t, kCarrierLinkIdBytes> link_id{};
+
+    bool has_static_keys{false};
+    std::array<uint8_t, kCarrierKeyBytes> local_static_private{};
+    std::array<uint8_t, kCarrierKeyBytes> local_static_public{};
+    std::array<uint8_t, kCarrierKeyBytes> peer_static_public{};
+
+    bool has_psk{false};
+    std::array<uint8_t, kCarrierKeyBytes> psk{};
+
+    // Precomputed pre-handshake root key (populated when `load_files == true`).
+    bool root_ready{false};
+    std::array<uint8_t, kCarrierKeyBytes> root_key{};
+
+    bool low_entropy{true};
+    uint8_t padding_max{64};
+    uint32_t rekey_seconds{3600};
+    uint32_t probe_tarpit_ms{3000};
+    std::shared_ptr<CarrierReplayCache> replay_cache;
+
+    CarrierLinkConfig() = default;
+    ~CarrierLinkConfig();
+    CarrierLinkConfig(const CarrierLinkConfig&) = default;
+    CarrierLinkConfig& operator=(const CarrierLinkConfig&) = default;
+    CarrierLinkConfig(CarrierLinkConfig&&) noexcept = default;
+    CarrierLinkConfig& operator=(CarrierLinkConfig&&) noexcept = default;
+};
+
+/// Validates `links.<name>.settings` for Nitrogen and populates `out`.
+/// Never leaks secret values or secret file paths in `error`.
+bool parse_and_validate_carrier_settings(const std::string& link_name,
+                                         bool has_via,
+                                         const nlohmann::json& settings,
+                                         CarrierLinkConfig& out,
+                                         std::string& error,
+                                         bool load_files = true);
+
+/// Single-direction AEAD cipher state + ChaCha20 24-bit frame-header mask stream
+/// + keyed `15-to-17` low-entropy lookup table.
+class CarrierDirectionState {
+public:
+    CarrierDirectionState() noexcept;
+    ~CarrierDirectionState();
+
+    CarrierDirectionState(const CarrierDirectionState&) = delete;
+    CarrierDirectionState& operator=(const CarrierDirectionState&) = delete;
+    CarrierDirectionState(CarrierDirectionState&& other) noexcept;
+    CarrierDirectionState& operator=(CarrierDirectionState&& other) noexcept;
+
+    bool init(CarrierCipher cipher,
+              const std::array<uint8_t, kCarrierKeyBytes>& aead_key,
+              const std::array<uint8_t, kCarrierKeyBytes>& hdr_mask_key,
+              const std::array<uint8_t, kCarrierKeyBytes>& codec_key,
+              bool low_entropy) noexcept;
+    void reset() noexcept;
+
+    bool initialized() const noexcept { return initialized_; }
+    bool low_entropy() const noexcept { return low_entropy_; }
+    uint64_t counter() const noexcept { return counter_.load(std::memory_order_relaxed); }
+    const LowEntropyTable& codec() const noexcept { return codec_; }
+
+    /// Peeks the 24-bit header mask for the current frame without advancing.
+    uint32_t peek_header_mask24() noexcept;
+
+    /// Consumes the current 24-bit header mask after a frame header is committed.
+    uint32_t consume_header_mask24() noexcept;
+
+    bool seal(std::span<const uint8_t, kCarrierHeaderBytes> masked_hdr_ad,
+              std::span<const uint8_t> plaintext,
+              std::span<uint8_t> out_ciphertext_and_tag) noexcept;
+
+    bool open(std::span<const uint8_t, kCarrierHeaderBytes> masked_hdr_ad,
+              std::span<const uint8_t> ciphertext_and_tag,
+              std::span<uint8_t> out_plaintext) noexcept;
+
+private:
+    void refill_mask_block() noexcept;
+
+    EVP_AEAD_CTX ctx_{};
+    std::array<uint8_t, kCarrierKeyBytes> aead_key_{};
+    std::array<uint8_t, kCarrierKeyBytes> mask_key_{};
+    std::array<uint8_t, 576> mask_buf_{};  // exact multiple of 3 (192 x 24-bit masks) and 64
+    uint64_t mask_block_counter_{0};
+    size_t mask_pos_{576};
+    LowEntropyTable codec_{};
+    CarrierCipher cipher_{CarrierCipher::Aes256Gcm};
+    std::atomic<uint64_t> counter_{0};
+    bool low_entropy_{true};
+    bool initialized_{false};
+};
+
+struct CarrierHandshakeOutput {
+    CarrierDirectionState tx;
+    CarrierDirectionState rx;
+    std::array<uint8_t, 32> transcript_id{};
+    uint8_t padding_max{64};
+};
+
+enum class CarrierWriteStatus : uint8_t {
+    Ok = 0,
+    Again = 1,
+    Error = 2,
+};
+
+/// Post-handshake Nitrogen TCP carrier stream supporting multi-record `16 KiB`
+/// batch packing, ChaCha20-masked 24-bit headers, inner random jitter padding,
+/// session-keyed `15-to-17` low-entropy wire encoding, 1-byte-granularity outer
+/// printable-ASCII suffixes, and short-write retention.
+class CarrierSession {
+public:
+    CarrierSession() noexcept;
+    explicit CarrierSession(CarrierHandshakeOutput&& hs) noexcept;
+    ~CarrierSession();
+
+    CarrierSession(const CarrierSession&) = delete;
+    CarrierSession& operator=(const CarrierSession&) = delete;
+    CarrierSession(CarrierSession&& other) noexcept;
+    CarrierSession& operator=(CarrierSession&& other) noexcept;
+
+    void adopt(CarrierHandshakeOutput&& hs) noexcept;
+
+    const std::array<uint8_t, 32>& transcript_id() const noexcept { return transcript_id_; }
+    uint64_t tx_frames() const noexcept { return tx_.counter(); }
+    uint64_t rx_frames() const noexcept { return rx_.counter(); }
+    int64_t activated_ns() const noexcept { return activated_ns_; }
+    int64_t last_rx_authenticated_ns() const noexcept {
+        return last_rx_authenticated_ns_.load(std::memory_order_relaxed);
+    }
+
+    bool hard_frame_limit_reached() const noexcept {
+        return tx_.counter() >= kCarrierHardFrameLimit || rx_.counter() >= kCarrierHardFrameLimit;
+    }
+    bool soft_frame_limit_reached() const noexcept {
+        return tx_.counter() >= kCarrierSoftFrameLimit || rx_.counter() >= kCarrierSoftFrameLimit;
+    }
+
+    /// Seals a batch of 1 or more logical records into a single wire frame.
+    bool seal_batch(std::span<const LogicalRecordView> records,
+                    std::vector<uint8_t>& wire_out,
+                    std::string& error);
+
+    bool has_pending_tx() const noexcept {
+        return pending_tx_offset_ < pending_tx_wire_.size();
+    }
+
+    CarrierWriteStatus flush_pending_tx(InboundStream& io, std::string& error);
+
+    CarrierWriteStatus send_batch(InboundStream& io,
+                                  std::span<const LogicalRecordView> records,
+                                  size_t* wire_bytes_out,
+                                  std::string& error);
+
+    CarrierWriteStatus send_record(InboundStream& io,
+                                   uint8_t kind,
+                                   std::span<const uint8_t> body,
+                                   size_t* wire_bytes_out,
+                                   std::string& error);
+
+    /// Receives and authenticates the next logical record (transparently unpacking
+    /// multi-record batch frames and discarding inner/outer padding).
+    bool receive_record(InboundStream& io,
+                        uint8_t& kind_out,
+                        std::vector<uint8_t>& body_out,
+                        size_t* wire_bytes_out,
+                        std::string& error);
+
+private:
+    bool fill_rx_bytes(InboundStream& io, size_t needed, std::string& error);
+
+    CarrierDirectionState tx_;
+    CarrierDirectionState rx_;
+    std::array<uint8_t, 32> transcript_id_{};
+    uint8_t padding_max_{64};
+    int64_t activated_ns_{0};
+    std::atomic<int64_t> last_rx_authenticated_ns_{0};
+
+    std::vector<uint8_t> tx_plain_scratch_;
+    std::vector<uint8_t> tx_raw_scratch_;
+    std::vector<uint8_t> pending_tx_wire_;
+    size_t pending_tx_offset_{0};
+
+    std::vector<uint8_t> rx_stream_buf_;
+    size_t rx_stream_head_{0};
+    std::vector<uint8_t> rx_raw_scratch_;
+    std::vector<uint8_t> rx_plain_scratch_;
+    std::deque<DecodedLogicalRecord> rx_unpacked_queue_;
+};
+
+/// Executes Initiator `M1 -> M2` 1-RTT PFS handshake over `io`.
+bool carrier_client_handshake(const CarrierLinkConfig& cfg,
+                              InboundStream& io,
+                              CarrierSession& out,
+                              std::string& error);
+
+/// Executes Responder `M1 -> anti-replay -> M2` handshake over `io`.
+/// Enters silent zero-response tarpit drain on any invalid, unauthenticated, or
+/// replayed input so active probes observe zero protocol fingerprint.
+bool carrier_server_handshake(const CarrierLinkConfig& cfg,
+                              InboundStream& io,
+                              CarrierSession& out,
+                              std::string& error);
+
+}  // namespace kerlico::nitrogen

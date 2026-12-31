@@ -1,32 +1,26 @@
 # Nitrogen Design
 
 - Repository: `kerlico/nitrogen` (module `nitrogen`, config alias `nitrogen`)
-- Role: authenticated router-to-router peer link (`links.<name>`) carrying IPv4/IPv6 packets and a reliable `BgpByteChannel`
-- Interoperability: Noise Protocol Framework rev 34 (`noise`), RFC 9329 + RFC 7296 + RFC 7383 + RFC 4303 (`ipsec-tcp`), and `GM/T 0022-2023` + `GM/T 0015` (`gm-ipsec-tcp`)
+- Role: authenticated router-to-router TCP peer link (`links.<name>`) carrying IPv4/IPv6 packets and a reliable `BgpByteChannel`
 - Upstream design: [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
 
 ## 1. Scope
 
-**Supported link profiles** (`links.<name>` with `"protocol": "nitrogen"`):
+**Supported link protocol** (`links.<name>` with `"protocol": "nitrogen"`):
 
-- `framing: "noise"` (default): Noise Protocol Framework revision 34 `Noise_IK` and `Noise_IKpsk2` over X25519, `chacha20-poly1305` (default) or `aes-256-gcm`, and SHA-256, designed for links dialled through `via: "landing"` / `"landing:<name>"` or private networks (`19` bytes outer record overhead per IP packet).
-- `framing: "ipsec-tcp"`: user-space RFC 9329 (`IKETCP`) encapsulation of RFC 7296 IKEv2, RFC 7383 `SKF` encrypted fragmentation, and RFC 4303 direct tunnel-mode ESP (`AES-256-GCM-16` or `ChaCha20-Poly1305`, `PRF_HMAC_SHA2_256`, `ECP_256` Group 19 or `X25519` Group 31), authenticating inside encrypted `IKE_AUTH` via 32-byte PSK, pinned Ed25519 (RFC 8420), or X.509 CA certificates.
-- `framing: "gm-ipsec-tcp"`: `GM/T 0022-2023` IPsec VPN over RFC 9329 `IKETCP` (`sm2p256v1`, `PRF_HMAC_SM3`, `SM4-GCM` default or `SM4-CBC` + `HMAC-SM3`), authenticating inside encrypted `IKE_AUTH` via 32-byte PSK, external `GM/T 0015` dual-SM2 PEM certificates, or direct dual-SM2 key pins with deterministic in-memory `GM/T 0015` certificate synthesis.
+- Unified signature-free, low-entropy polymorphic TCP carrier authenticating via pinned X25519 static keys (`privateKeyFile` + `peerPublicKey`), a 32-byte preshared secret (`pskFile`), or both combined, with ephemeral X25519 Perfect Forward Secrecy on every TCP connection, `AES-256-GCM` (default) or `ChaCha20-Poly1305` AEAD, ChaCha20 24-bit frame-header masking, multi-record `16 KiB` batch coalescing, session-keyed `15-to-17` hybrid low-entropy wire encoding (`lowEntropy: true` by default), 1-byte-granularity outer printable-ASCII suffixes, and back-to-back initial handshake TCP write segmentation.
 
 **Roles**: `PeerLink` and `BgpByteChannel` (`validate_link` and `make_link` only). Nitrogen exposes neither a client proxy `InboundNode` nor a proxy `Landing` dialer.
 
 **Deliberately not supported**:
 
-- Cleartext `"plain"` framing, automatic protocol sniffing, or unauthenticated cipher/PSK downgrade.
-- Inline private keys or preshared keys in JSON configuration.
-- Kernel `XFRM` or `PF_KEY` sockets; all IKEv2, ESP, and Noise cryptography executes in user space.
+- UDP transport, TLS/HTTPS handshakes, X.509 certificates, SNI/Host domain headers, or static cleartext protocol magic prefixes (such as `"IKETCP"`).
+- Cleartext framing, automatic protocol downgrade, or inline secret values in JSON configuration.
 - BGP message parsing or route selection; Nitrogen transports opaque BGP bytes and validated IPv4/IPv6 packets for the SDK's `BgpEngine` and `FibRouter`.
 
 ## 2. Interoperability
 
-- `noise` follows [Noise Protocol Framework revision 34](https://noiseprotocol.org/noise.html) (`Noise_IK_25519_ChaChaPoly_SHA256`, `Noise_IKpsk2_25519_ChaChaPoly_SHA256`, `Noise_IK_25519_AESGCM_SHA256`, `Noise_IKpsk2_25519_AESGCM_SHA256`) with prologue `"kerlico/nitrogen/v1" || linkId[16]` and 2-byte big-endian record length authenticated as explicit AEAD associated data. `tests/noise_and_session.cpp` verifies the handshake hash and transport ciphertexts byte-for-byte against the deterministic worked wire vector.
-- `ipsec-tcp` follows RFC 9329 (`IKETCP` 6-byte initiator prefix and 2-byte length framing), RFC 7296 IKEv2 (`IKE_SA_INIT`, `IKE_AUTH`, `CREATE_CHILD_SA`, `INFORMATIONAL` DPD and `DELETE`), RFC 7383 (`SKF` encrypted fragmentation), RFC 8420 (`Ed25519` `AUTH`), and RFC 4303 tunnel-mode ESP (`Next Header` `4` IPv4, `41` IPv6, `59` dummy, `253` Nitrogen control), matching strongSwan `IKETCP` routed tunnel-mode wire framing.
-- `gm-ipsec-tcp` follows `GM/T 0022-2023`, `GM/T 0015`, `GB/T 32918.3` (`sm2p256v1`), `GB/T 32905` (`SM3`), and `GB/T 32907` / `GB/T 36624` (`SM4-GCM` / `SM4-CBC`), verified against `GM/T 0022` and ShangMi primitive test vectors in `tests/ipsec.cpp`.
+Nitrogen is Kerlico's internal router-to-router peer-link protocol (`kerlico/nitrogen/v3`). Both peers run `kerlico-server` (or `kerlico-nitrogen-server`) sharing a 16-byte `linkId` and matching authentication keys (`pskFile` and/or reciprocal X25519 `privateKeyFile` + `peerPublicKey`), cipher selection, and `lowEntropy` setting. `tests/carrier_and_session.cpp`, `tests/link_e2e.cpp`, and `tests/reliability.cpp` verify wire statistics (`popcount`, printable ASCII density, full 256-byte histogram coverage, mod-8 length uniformity, and handshake segmentation), handshake authentication, active-probe silence, multi-stream BGP/IP multiplexing, and `5 ms` erasure recovery across direct TCP, `via` landings, and P2P hole-punched TCP streams.
 
 ## 3. Architecture
 
@@ -34,68 +28,72 @@
 flowchart TB
     MOD["src/module.cpp<br/>kerlico::modules::nitrogen()"]
     SESS["src/session.cpp<br/>NitrogenPeerLink + BgpByteChannel"]
-    NOISE["src/noise.cpp<br/>Noise rev 34 IK / IKpsk2 + AEAD"]
-    IPSEC["src/ipsec.cpp<br/>RFC 9329 IKETCP + IKEv2 + ESP"]
-    GM["src/gm_crypto.cpp<br/>SM2 / SM3 / SM4 + GM/T 0015 X.509"]
-    GMSSL["third_party/gmssl<br/>hidden-visibility C99 ShangMi subset"]
+    REL["src/reliability.cpp<br/>GF(2^8) Cauchy FEC + 1+1 PRP +<br/>5ms ReorderPlayoutRing"]
+    CAR["src/carrier.cpp<br/>1-RTT PFS sandwich handshake +<br/>16 KiB batched AEAD + replay cache"]
+    LE["src/low_entropy.cpp<br/>Keyed 15-to-17 SWAR + NEON codec"]
     BSSL["kerlico-crypto (SDK BoringSSL)"]
-    OUT["kerlico-outbound (SDK)<br/>direct TCP 4500 or landing stream"]
+    OUT["kerlico-outbound (SDK)<br/>direct TCP, P2P, or landing stream"]
 
     MOD --> SESS
-    SESS --> NOISE
-    SESS --> IPSEC
+    SESS --> REL
+    SESS --> CAR
     SESS --> OUT
-    NOISE --> BSSL
-    IPSEC --> BSSL
-    IPSEC --> GM
-    GM --> GMSSL
+    CAR --> LE
+    CAR --> BSSL
+    LE --> BSSL
 ```
 
-`NitrogenPeerLink` owns slot admission, the `64 KiB` BGP retransmission ring, flow hashing, liveness timers, and state transitions, delegating per-stream cryptography to `NoiseTransportSession` or `IpsecTcpSession`.
+`NitrogenPeerLink` owns slot admission, the `64 KiB` BGP retransmission ring, `32`-record / `16 KiB` TX batch coalescing, congestion-aware multi-carrier slot selection, queue rescue, liveness timers, and state transitions. `CarrierSession` and `LowEntropyTable` handle per-stream 1-RTT authentication, anti-replay filtering, 24-bit header masking, AEAD batch sealing, `15-to-17` hybrid low-entropy wire encoding, and 1-byte-granularity outer printable-ASCII suffixes.
 
 | File | Role |
 |---|---|
 | `src/module.cpp` | `kerlico::modules::nitrogen()`: registers `validate_link` and `make_link` |
-| `src/session.hpp/.cpp` | `NitrogenPeerLink`, `BgpByteChannel`, slot admission/cutover, `64 KiB` BGP ring, SipHash-2-4 5-tuple/fragment rendezvous cache, liveness and key-budget maintenance |
-| `src/noise.hpp/.cpp` | Noise rev 34 `IK` / `IKpsk2` state machine, post-`Split()` explicit-AD record cipher, permission-checked 32-byte Base64 secret loader, `noise` settings validator |
-| `src/ipsec.hpp/.cpp` | User-space RFC 9329 `IKETCP`, RFC 7296 / `GM/T 0022-2023` IKEv2, RFC 7383 `SKF`, in-band `CREATE_CHILD_SA` rekeying, RFC 7296 §2.4 DPD, and RFC 4303 tunnel-mode ESP |
-| `src/gm_crypto.hpp/.cpp` | ShangMi wrapper (`SM2`, `SM3`, `SM4-GCM`, `SM4-CBC`) and `GM/T 0015` dual-certificate validation and deterministic synthesis |
-| `third_party/gmssl/` | Private hidden-visibility C99 subset of GmSSL 3 isolated from BoringSSL symbols |
+| `src/low_entropy.hpp/.cpp` | Compile-time verified 128-symbol low-Hamming-weight / printable-ASCII alphabet (`mean popcount = 3.2500`, `73.44%` printable/whitespace ASCII) + 64-symbol printable suffix alphabet (`mean popcount = 3.2031`), ChaCha20 Fisher-Yates permutation + 512-slot raw-lane schedule, and 64-bit SWAR + ARM64 NEON `vqtbl4q_u8` / `vbslq_u8` `15-to-17` codec |
+| `src/carrier.hpp/.cpp` | Pre-handshake `K_root` derivation, sanitized 12-byte printable-ASCII preamble + per-connection handshake codec, 1-RTT ephemeral-X25519 PFS handshake (`M1 -> M2`) with authenticated `36..99` B printable suffixes and initial TCP write segmentation, two-epoch `4,096`-slot `nonce_i` replay cache, zero-response tarpit drain, ChaCha20 24-bit header mask stream, `16,436` B multi-record batch AEAD (`AES-256-GCM` / `ChaCha20-Poly1305`), and `0600` secret loader |
+| `src/session.hpp/.cpp` | `NitrogenPeerLink`, `BgpByteChannel`, slot admission/cutover, `64 KiB` BGP ring, `32`-record TX coalescing, congestion-aware carrier-diverse scheduler, queue rescue, liveness and key-budget maintenance |
+| `src/reliability.hpp/.cpp` | Split-nibble SIMD `GF(2^8)` Cauchy Reed-Solomon codec, zero-hold systematic `ReliabilitySender` (`adaptive` / `fec` / `duplicate`), `65,536`-packet bitmap deduplicator, and bounded `windowMs` (`5 ms`) `ReliabilityReceiver` |
 
 ## 4. Wire format
 
-### Native `noise` framing
+### Keyed `15-to-17` hybrid low-entropy codec and sandwich framing (`lowEntropy: true`)
 
-Handshake messages use a 2-byte big-endian payload length (`00 60` + 96 bytes for `M1: e, es, s, ss`; `00 30` + 48 bytes for `M2: e, ee, se[, psk]`). Post-`Split()` transport records authenticate the 2-byte length header as AEAD associated data:
+1. **`15-to-17` hybrid body encoding (`13.33%` expansion)**: every pre-encoded frame body (`3 B masked_hdr + plain_len + 16 B tag = plain_len + 19`) is padded inside its AEAD plaintext boundary to an exact multiple of `15` bytes (`15 * G`), then encoded group-by-group into `17 * G` wire bytes:
+   - Bytes `0..13` (`2 x 56` bits) unpack into sixteen 7-bit indices mapped through a ChaCha20-permuted 128-symbol alphabet (`91` printable ASCII bytes, `3` whitespace bytes `\t\n\r`, `1` weight-0 byte, `6` weight-1 bytes, `15` weight-2 bytes, and `12` weight-3 bytes; exact `mean popcount = 416 / 128 = 3.2500`).
+   - Byte `14` (already uniform encrypted ciphertext) is spliced unmodified into lane `p = raw_pos_at(frame_seq, g) in 0..16`, where `raw_pos[512]` is ChaCha20-derived per direction and mixed with the 64-bit `frame_seq` via a golden-ratio product. This populates all `256` byte values (`0x00..0xFF`) across a stream at aperiodic offsets while holding overall body `mean popcount` at `(16 * 3.25 + 4.0) / 17 = 3.2941 < 3.40` and printable/whitespace ASCII above `71%`.
+2. **1-byte-granularity outer printable-ASCII suffix**: the masked 24-bit header carries both `plain_len` and an unaligned `outer_suffix_len` drawn uniformly across a multiple-of-8 integer span (`36..99` B on handshakes; `0..31` B on data frames) and filled from `kPrintableSuffixAlphabet` (`64` printable ASCII characters `[0x20..0x7E]`, `mean popcount = 3.17`). Wire frame sizes therefore span all `len % 8` remainders `0..7` uniformly on both small packets and `16 KiB` bulk frames.
 
-| Offset | Size | Field |
+### Handshake frames (`M1` and `M2`)
+
+| Message | Outer wire layout (`lowEntropy: true`) | Encrypted AEAD plaintext |
 |---|---|---|
-| `0` | `2` B | `be16(L)` (`17 <= L <= 16400`), authenticated as AEAD associated data |
-| `2` | `L - 16` B | Ciphertext of `u8(kind) || body` (`1..16384` B plaintext) |
-| `2 + L - 16` | `16` B | ChaCha20-Poly1305 (LE counter) or AES-256-GCM (BE counter) authentication tag |
+| `M1` (Dialer -> Listener) | `preamble_i[12] (printable ASCII 0x21..0x7E) \|\| 15-to-17(masked_hdr24[3] \|\| AEAD(K_m1, AD=preamble_i\|\|hdr, plain_1) \|\| tag[16]) \|\| auth_printable_suffix[36..99]` | `nonce_i[16] \|\| E_i[32] \|\| be64(unix_sec)[8] \|\| inner_pad_len[1] \|\| rand_pad[0..75]` |
+| `M2` (Listener -> Dialer) | `preamble_r[12] (printable ASCII 0x21..0x7E) \|\| 15-to-17(masked_hdr24[3] \|\| AEAD(K_m2, AD=preamble_r\|\|hdr, plain_2) \|\| tag[16]) \|\| auth_printable_suffix[36..99]` | `nonce_r[16] \|\| E_r[32] \|\| ee_confirm[16] \|\| inner_pad_len[1] \|\| rand_pad[0..75]` |
 
-### Enterprise `ipsec-tcp` and `gm-ipsec-tcp` framing (RFC 9329 `IKETCP`)
+Each connection's `preamble[12]` (sanitized so leading tokens never collide with HTTP/SSH/SIP parser prefixes) serves as the `HKDF-SHA256` salt over `K_root` to derive a one-time `aead_key`, `hdr_mask24`, `suffix_key`, and `LowEntropyTable`, ensuring no two connections share the same handshake symbol permutation. On direct links (`lowEntropy: true`), `M1` and `M2` are written across `2` or `3` non-8-byte-aligned back-to-back TCP `write()` calls with zero sleep delay.
 
-The dialer sends the 6-byte ASCII prefix `IKETCP` (`49 4b 45 54 43 50`) once per TCP stream. Every frame begins with `be16(TotalLength)` including the 2-byte length field itself:
+### Post-handshake batched transport frame
 
-| Frame type | Wire layout after `be16(TotalLength)` | Inner demultiplexing |
-|---|---|---|
-| IKEv2 control | `0x00000000` (4 B non-ESP marker) `\|\|` IKEv2 header (28 B) `\|\|` payloads (`SA`, `KE`, `Ni`/`Nr`, `SK` / `SKF`) | `IKE_SA_INIT`, encrypted `IKE_AUTH`, `CREATE_CHILD_SA`, `INFORMATIONAL` DPD / `DELETE` |
-| Tunnel-mode ESP | `SPI` (4 B) `\|\|` `Seq` (4 B) `\|\|` `IV` (8/16 B) `\|\|` AEAD/CBC `[Payload \|\| Pad \|\| PadLen(1) \|\| NextHdr(1)]` `\|\|` `ICV` | `NextHdr = 4`: raw IPv4 (`0` extra header bytes)<br/>`NextHdr = 41`: raw IPv6 (`0` extra header bytes)<br/>`NextHdr = 59`: dummy packet (discarded)<br/>`NextHdr = 253`: Nitrogen control (`01..04` carry `kind \|\| linkId[16] \|\| body`; `10..21` carry `kind \|\| body`, padded per RFC 4303 §2.4) |
+| Layer | Layout |
+|---|---|
+| Pre-encoded raw body (`15 * G` B when `lowEntropy: true`) | `masked_hdr24[3] \|\| ciphertext[plain_len] \|\| tag[16]`, where `hdr24 = (0x5 << 20) \| (outer_suffix_len << 15) \| plain_len` masked by `CRYPTO_chacha_20` keystream and passed as AEAD associated data |
+| Wire frame | `15-to-17(raw_body)[17 * G] \|\| printable_suffix[outer_suffix_len]` (or `raw_body \|\| rand_suffix[outer_suffix_len]` when `lowEntropy: false`) |
 
-### Logical Nitrogen session records
+### Logical Nitrogen sub-records inside a batch frame
 
 | Kind (hex) | Body fields (big-endian) | Allowed slots and purpose |
 |---|---|---|
-| `01 OPEN` | `count:u8 (0..16), mtu:u16 (1280..9000)` | Initial `slot = 0` stream from dialer |
-| `02 OPEN_OK` | `sid[16], count:u8, mtu:u16` | Listener negotiates `min(count)` and `min(mtu)` |
+| `00 PAD_END` | trailing random bytes to end of frame | Terminates sub-record list inside a batch frame (no 2-byte length field) |
+| `01 OPEN` | `count:u8 (0..16), mtu:u16 (1280..9000)[, flags:u8]` | Initial `slot = 0` stream from dialer (`flags = 0x01` negotiates `reliability`) |
+| `02 OPEN_OK` | `sid[16], count:u8, mtu:u16[, ackFlags:u8]` | Listener negotiates `min(count)`, `min(mtu)`, and echoes capability flags |
 | `03 ATTACH` | `sid[16], slot:u8, generation:u64, rxNext:u64` | Dedicated data slot `1..count` (`rxNext = 0`) or replacement `slot = 0` |
 | `04 ATTACH_OK` | `sid[16], slot:u8, generation:u64, rxNext:u64` | Listener confirms slot generation and echoes its `slot = 0` `rxNext` |
 | `10 BGP_DATA` | `offset:u64, bytes[1..16375]` | `slot = 0` continuous BGP byte stream |
 | `11 BGP_ACK` | `rxNext:u64` | `slot = 0` cumulative contiguous BGP acknowledgement |
-| `20 PING`, `21 PONG` | `token:u64` | Same-stream probe (`noise` liveness or `telemetryRouting` data RTT) |
-| `22 REPLACE` | empty | Listener soft-rekey replacement hint (`noise` only) |
+| `20 PING`, `21 PONG` | `token:u64` | Same-stream liveness or `telemetryRouting` RTT probe |
+| `22 REPLACE` | empty | Listener soft-rekey replacement hint |
 | `40 IPv4`, `60 IPv6` | Complete validated IP packet `<= negotiated_mtu` | `slot = 0` when `count == 0`; `slot = 1..count` when `count > 0` |
+| `43 REL_DATA` | `seq:u64, group:u32, shard:u8, maxK:u8, parityM:u8, flags:u8, ip_pkt` | Systematic reliability data frame (`group = 0` on `1+1` duplicate packets) |
+| `44 REL_PARITY` | `baseSeq:u64, group:u32, parityIdx:u8, actualK:u8, parityM:u8, maxK:u8, coded[10 + maxIpLen]` | `GF(2^8)` Cauchy RS parity shard over virtual shards `[be64(seq_i) \|\| be16(len_i) \|\| ip_pkt_i \|\| 0..0]` |
 
 ## 5. Handshake and session lifecycle
 
@@ -103,22 +101,19 @@ The dialer sends the 6-byte ASCII prefix `IKETCP` (`49 4b 45 54 43 50`) once per
 sequenceDiagram
     participant D as Dialer
     participant L as Listener
-    D->>L: Noise M1..M2 or IKETCP + IKE_SA_INIT + encrypted IKE_AUTH
-    D->>L: Encrypted OPEN(count, mtu) [+ linkId on IPsec]
-    L-->>D: Encrypted OPEN_OK(sid, min_count, min_mtu) [+ linkId on IPsec]
+    D->>L: Segmented M1 (printable preamble_i, 15-to-17 body, auth printable suffix)
+    Note over L: Derive one-time M1 keys from preamble_i,<br/>verify AEAD + suffix + ±300s clock + 4096-nonce cache<br/>(silent tarpit drain on any failure)
+    L-->>D: Segmented M2 (printable preamble_r, 15-to-17 body, auth printable suffix)
+    D->>L: Encrypted OPEN(count, mtu[, flags])
+    L-->>D: Encrypted OPEN_OK(sid, min_count, min_mtu[, ackFlags])
     opt Dedicated data slots (count in 1..16)
-        D->>L: Fresh handshake + ATTACH(sid, slot, gen=1, rxNext=0)
+        D->>L: Fresh M1..M2 + ATTACH(sid, slot, gen=1, rxNext=0)
         L-->>D: ATTACH_OK(sid, slot, gen=1, rxNext=0)
     end
-    D<<->>L: BGP_DATA / BGP_ACK on slot 0 + IPv4 / IPv6 packets
-    opt Hitless slot-0 replacement (ATTACH gen >= 1)
-        D->>L: Fresh handshake + ATTACH(sid, slot=0, gen, dialer_rxNext)
-        L-->>D: ATTACH_OK(sid, slot=0, gen, listener_rxNext)
-        D<<->>L: Replay [peer_rxNext, txNext) under new keys (session_epoch unchanged)
-    end
+    D<<->>L: BGP_DATA / BGP_ACK on slot 0 + coalesced IPv4 / IPv6 batches
 ```
 
-When `count == 0` (the default on `ipsec-tcp` and `gm-ipsec-tcp`), `OPEN_OK` immediately makes `slot = 0` usable for both BGP and IP forwarding over a single outer `TCP 4500` connection. When `count > 0`, the link enters `Binding` on `OPEN_OK` and transitions to `Ready` upon the first `ATTACH_OK` on `slot = 1..count`.
+When `count == 0`, `OPEN_OK` immediately makes `slot = 0` usable for both BGP and IP forwarding over a single TCP connection. When `count > 0` (default `4`), the link enters `Binding` on `OPEN_OK` and transitions to `Ready` upon the first `ATTACH_OK` on `slot = 1..count`.
 
 ```mermaid
 stateDiagram-v2
@@ -136,26 +131,24 @@ stateDiagram-v2
     Down --> [*] : stop()
 ```
 
-`BgpByteChannel::session_epoch()` increments monotonically on each fresh `OPEN` / `OPEN_OK` session and remains constant across hitless `ATTACH(slot=0)` rebinds.
-
 ## 6. Data plane
 
-Each bound `SlotStream` runs a `1 MiB`-stack `CompactThread` RX reader and an owned `1 MiB`-stack `CompactThread` TX writer with exclusive cipher ownership. Direct TCP sockets apply `tune_tcp_socket` (`TCP_NODELAY`, `SO_NOSIGPIPE`, kernel BBR where available) and cap `TCP_NOTSENT_LOWAT` at `64 KiB` when `streams == 0` so bulk IP traffic cannot queue multi-megabyte kernel socket buffers ahead of BGP `KEEPALIVE` or IKEv2 DPD frames.
+Each bound `SlotStream` runs a `1 MiB`-stack `CompactThread` RX reader and an owned `1 MiB`-stack `CompactThread` TX writer with exclusive cipher state. Direct TCP sockets apply `tune_tcp_socket` (`TCP_NODELAY`, `SO_NOSIGPIPE`, kernel BBR where available) and cap `TCP_NOTSENT_LOWAT` at `64 KiB` when `streams == 0`.
 
 ```mermaid
 flowchart LR
-    BGP["BgpByteChannel::try_write<br/>64 KiB TX ring"] --> PRI["Slot 0 strict priority TX<br/>1. DPD / ACK / PING<br/>2. BGP_DATA chunks<br/>3. Bounded IP queue"]
+    BGP["BgpByteChannel::try_write<br/>64 KiB TX ring"] --> PRI["Slot 0 strict priority TX<br/>1. ACK / PING / REPLACE<br/>2. BGP_DATA chunks<br/>3. Coalesced IP batch"]
     FIB["PeerLink::send_ip_packet<br/>exact IPv4 / IPv6 check"] --> HASH["Keyed SipHash-2-4<br/>5-tuple / frag_id + IPv6 ext walk"]
     HASH --> CACHE["4096-entry 4-way flow cache<br/>+ HRW rendezvous over live slots"]
     CACHE -->|"count == 0"| PRI
-    CACHE -->|"count in 1..16"| DTX["Data slot 1..N TX queue<br/>(1024 pkts / 2 MiB cap)"]
-    PRI --> SEAL["Noise explicit-AD AEAD<br/>or tunnel-mode ESP"]
+    CACHE -->|"count in 1..16"| DTX["Data slot 1..N TX queue<br/>coalesce up to 32 pkts / 16 KiB"]
+    PRI --> SEAL["Masked-hdr24 AEAD + 15-to-17 encode<br/>+ 1B-granular printable suffix"]
     DTX --> SEAL
 ```
 
-- **Short-write safety (`noise`)**: plaintext records wait in bounded queues before sealing; once sealed, `NoiseTransportSession` retains the exact ciphertext and write offset across partial `InboundStream::write` returns or `OpenError::Kind::Again`.
-- **Fragment-consistent flow striping (`streams: 1..16`)**: unfragmented TCP/UDP/SCTP packets hash `(src, dst, proto, sport, dport)`; fragmented IPv4 packets (`MF` or fragment offset nonzero) and IPv6 packets carrying a Fragment extension header (parsed up to 8 bounded extension headers) hash `(src, dst, proto, frag_id)` so every fragment of one datagram lands on the same slot.
-- **Activity-suppressed jittered liveness**: every slot records monotonic `lastRxAuthenticatedNs` on authenticated inbound frames. When `telemetryRouting` is `false`, `noise` `PING` (`1,000 ms ± 25%`) and IPsec empty `INFORMATIONAL` DPD (`30,000 ms ± 25%`) are suppressed whenever `lastRxAuthenticatedNs` advanced during the interval. When `telemetryRouting` is `true`, data carriers sample smoothed RTT via `PING` / `PONG`, updating `LinkMetrics::data_rtt_us` without mixing control-only `slot = 0` RTT when `count > 0`.
+- **Zero-hold multi-packet batch coalescing and 1-byte-granularity sandwich jitter**: when a single packet sits in `ip_queue`, the TX writer seals and flushes it immediately (`0 us` hold) with inner random jitter (when `< 512` B) plus a `0..31` B outer printable-ASCII suffix. Under load, up to `32` ready records (`<= 16,432` B) are packed into one AEAD seal and one `15-to-17` SIMD pass with a `0..31` B outer suffix so even saturated bulk writes vary at 1-byte granularity.
+- **Fragment-consistent flow striping (`streams: 1..16`) and congestion-aware carrier diversity**: unfragmented TCP/UDP/SCTP packets hash `(src, dst, proto, sport, dport)`; fragmented IPv4/IPv6 packets hash `(src, dst, proto, frag_id)`. Slots stalled in write backpressure (`>= 2 ms` active write or `>= 64 KiB` queued bytes) are deprioritized immediately, unsent records on a closed slot are rescued onto surviving carriers, and `stripeLandings` spreads slots across distinct `via` landing endpoints.
+- **Optional `5 ms` hitless erasure coding (`reliability`)**: systematic `REL_DATA` frames transmit immediately while computing `1..4` `GF(2^8)` Cauchy Reed-Solomon parity shards (`REL_PARITY`), paired with `1+1` duplication for packets `<= smallPacketBytes`, a `65,536`-packet deduplication bitmap, and a `5 ms` playout ring.
 
 ## 7. Configuration
 
@@ -164,51 +157,44 @@ Top-level `links.<name>` fields consumed by `nitrogen`:
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `mode` | string | required | `"dial"` or `"listen"` |
-| `address` / `listen` | string | required unless `p2p` enabled | Dial target host/IP or literal listener IP (`via` forbidden on `"listen"` and `"p2p"`; optional when `p2p` discovers peer endpoints dynamically) |
-| `port` | number | required unless `p2p` enabled | `1..65535` (`0` or omitted allowed when opt-in `p2p` hole punching is enabled; conventionally `4500` for `ipsec-tcp` and `gm-ipsec-tcp`) |
-| `via` | string | — | Optional `"landing"` or `"landing:<name>"` (`"dial"` only; landing endpoint is pinned per active session) |
-| `p2p` | object | — | Optional opt-in upstream-assisted dual-stack IPv6 / NAT1 / DDNS Simultaneous-Open P2P hole-punching config (`assistAddress`, `assistPort`, `secretFile`, `rendezvousId` or `settings.linkId`, optional `enableIpv6`, `bindAddress`, `bindPort`, `bindAddressV6`, `bindPortV6`, `mappedEndpoints`, `punchTimeoutMs`, `maxFailures`, `cooldownMs`, `directFallback`); supplies connected streams via `LinkSpec::dial` and `LinkSpec::accept` |
-| `streams` | number | `4` (`noise`), `0` (IPsec) | `0` multiplexes one TCP stream; `1..16` opens `slot = 0` + `streams` data slots (`50..250 ms` dial pacing on IPsec) |
+| `address` / `listen` | string | required unless `p2p` enabled | Dial target host/IP or literal listener IP |
+| `port` | number | required unless `p2p` enabled | `1..65535` (`0` or omitted allowed when `p2p` is enabled) |
+| `allowFrom` | array of strings | — | Optional source IPv4/IPv6 literal or CIDR whitelist (`"listen"` mode only; non-matching peers are closed with `RST` immediately upon `accept()` before spawning handshake workers) |
+| `via` | string | — | Optional `"landing"` or `"landing:<name>"` (`"dial"` only) |
+| `p2p` | object | — | Optional upstream-assisted dual-stack IPv6 / NAT1 / DDNS P2P hole-punching config |
+| `streams` | number | `4` | `0` multiplexes one TCP stream (`keepaliveSec = 60, holdTimeSec = 180`); `1..16` opens `slot = 0` + `streams` data slots (`keepaliveSec = 30, holdTimeSec = 90`) |
 | `mtu` | number | `1360` | Inner IP MTU in `1280..9000`; negotiated to `min(dialer, listener)` |
-| `probeIntervalMs` | number | `1000` (`noise`), `30000` (IPsec) | Jittered `±25%` per arm; must be `> 0` |
-| `probeTimeoutMs` | number | `3000` (`noise`), `90000` (IPsec) | Must be strictly greater than `probeIntervalMs` |
-| `fastFailoverMs` | number | `1500` (`noise`), `5000` (IPsec) | `slot = 0` control continuity recovery grace (`>= 0`) |
+| `probeIntervalMs` | number | `1000` (active), `10000..30000` (idle) | Suppresses probes while inbound traffic flows, probes at `1000 ms ± 25%` when outbound traffic awaits peer activity, and widens to a `10..30 s` uniform random walk during idle silence unless `probeIntervalMs` is explicitly pinned |
+| `probeTimeoutMs` | number | `3000` | Must be strictly greater than `probeIntervalMs` |
+| `fastFailoverMs` | number | `1500` | `slot = 0` control continuity recovery grace (`>= 0`) |
+| `reliability` | object | — | Optional `5 ms` hitless Cauchy RS FEC + `1+1` duplication config |
 
-`links.<name>.settings` keys (`src/noise.cpp`, `src/ipsec.cpp`):
+`links.<name>.settings` keys (`src/carrier.cpp`):
 
-| Key | Type | Default | Profiles | Notes |
-|---|---|---|---|---|
-| `framing` | string | `"noise"` | all | `"noise"`, `"ipsec-tcp"`, or `"gm-ipsec-tcp"` (`"plain"` rejected) |
-| `linkId` | string | required | all | Exact 32 hexadecimal digits (16 bytes) |
-| `cipher` | string | profile-dependent | all | `noise`: `"chacha20-poly1305"` (default), `"aes-256-gcm"`; `ipsec-tcp`: `"aes-256-gcm"` (default), `"chacha20-poly1305"`; `gm-ipsec-tcp`: `"sm4-gcm"` (default), `"sm4-cbc"` |
-| `rekeySeconds` | number | `3600` | all | `1..604800`; stream replacement at `90% ± 10%` or `2^23` records on `noise`, in-band `CREATE_CHILD_SA` on IPsec |
-| `privateKeyFile` | string | required on `noise` | `noise`, `ipsec-tcp` | `0600` regular file with canonical 44-char RFC 4648 Base64 32-byte X25519 (`noise`) or Ed25519 (`ipsec-tcp`) key |
-| `peerPublicKey` | string | required on `noise` | `noise`, `ipsec-tcp` | Canonical 44-char RFC 4648 Base64 32-byte peer public key pin |
-| `pskFile` | string | — | all | `0600` regular file with canonical 44-char Base64 32-byte random secret (`IKpsk2` on `noise`, `IKE_AUTH` PSK on IPsec) |
-| `localId`, `peerId` | string | required on IPsec | `ipsec-tcp`, `gm-ipsec-tcp` | Reciprocal IKE identities carried only inside encrypted `IKE_AUTH` |
-| `ikeDhGroup` | string | `"p256"` | `ipsec-tcp` | `"p256"` (Group 19) or `"x25519"` (Group 31) |
-| `signCertFile`, `signKeyFile`, `caFile` | string | — | `ipsec-tcp`, `gm-ipsec-tcp` | PEM X.509 (`ipsec-tcp`) or `GM/T 0015` signing credentials (`gm-ipsec-tcp`) |
-| `encCertFile`, `encKeyFile` | string | — | `gm-ipsec-tcp` | `GM/T 0015` SM2 encryption certificate/key (external PKI or direct-key file) |
-| `peerSignPublicKey`, `peerEncPublicKey` | string | — | `gm-ipsec-tcp` | Base64 33-byte compressed or 65-byte uncompressed `sm2p256v1` pins |
-| `gmTransforms` | object | `{130/129,129,129,1029}` | `gm-ipsec-tcp` | Optional private-use `GM/T 0022` Transform ID overrides (`encr`, `prf`, `integ`, `dh`) |
-
-Default BGP timers returned via `LinkDefaults`: `keepaliveSec = 3, holdTimeSec = 9` on `noise` when effective `streams >= 1`; `keepaliveSec = 60, holdTimeSec = 180` on `ipsec-tcp`, `gm-ipsec-tcp`, or when `streams == 0`.
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `linkId` | string | required | Exact 32 hexadecimal digits (16 bytes) bound into `K_root` |
+| `pskFile` | string | required unless static keys set | `0600` regular file with canonical 44-char Base64 32-byte shared secret (may be used alone or combined with static X25519 keys) |
+| `privateKeyFile` | string | optional (paired with `peerPublicKey`) | `0600` regular file with canonical 44-char Base64 32-byte X25519 static private key |
+| `peerPublicKey` | string | optional (paired with `privateKeyFile`) | Canonical 44-char Base64 32-byte peer X25519 static public key pin |
+| `cipher` | string | `"aes-256-gcm"` | `"aes-256-gcm"` or `"chacha20-poly1305"` |
+| `lowEntropy` | boolean | `true` | Enables session-keyed `15-to-17` hybrid low-entropy wire encoding, printable handshake preambles/suffixes, and initial TCP write segmentation (`false` permitted for links nested inside an encrypted `via` landing) |
+| `paddingMax` | number | `64` (direct), `16` (`via`) | Maximum random inner jitter (`< 512` B frames) and outer suffix cap (`0..31` B) |
+| `rekeySeconds` | number | `3600` | `1..604800`; hitless stream replacement at `90% ± 10%` or `2^23` frames |
 
 ## 8. Security notes
 
-- **Constant-time peer and link verification**: `noise` compares the decrypted initiator static X25519 public key against `peerPublicKey` with `CRYPTO_memcmp`; `ipsec-tcp` and `gm-ipsec-tcp` verify all peer identities and certificates strictly inside encrypted `IKE_AUTH` `SK` / `SKF` payloads (exposing zero cleartext domain names or certificates on TCP `4500`) and compare `linkId[16]` with `CRYPTO_memcmp` on `OPEN`, `OPEN_OK`, `ATTACH`, and `ATTACH_OK`.
-- **Key hygiene and zeroization**: secret key files must be regular files (`S_ISREG`) with zero group/other permissions (`(st_mode & 0077) == 0`) and non-zero canonical 32-byte Base64 values. Self-pins, reused signing/encryption SM2 key pairs, and inline JSON secrets fail closed. Ephemeral DH scalars, Noise chaining keys, temporary HKDF outputs, and buffered BGP plaintext are erased with `OPENSSL_cleanse` on `Split()` and `stop()`.
-- **Bounded admission and strict budgets**: listeners cap unauthenticated/unbound candidates at `32` with a 10-second handshake-and-binding deadline and a 10-second multi-stream opening deadline. Streams enforce hard cutoffs at `rekeySeconds` and `2^24` packets without counter wrap or cipher reuse.
-- **Redaction**: secret values, private keys, PSKs, packet payloads, and secret file paths never appear in error strings, logs, or stats counter names.
+- **Full-packet handshake authentication, active-probe silence, and anti-replay**: `carrier_server_handshake` validates the printable preamble, derives one-time handshake keys, authenticates both the AEAD body (`AD = preamble || masked_hdr24`) and the trailing outer suffix (`suffix_key`), checks `unix_sec` within `±300 s`, and checks `nonce_i[16]` against a bounded two-epoch (`2 x 4,096`) replay cache. Any invalid byte in preamble, body, or suffix, out-of-range header, stale timestamp, or replayed `M1` enters a zero-response tarpit drain (`0` response bytes).
+- **Perfect Forward Secrecy and key hygiene**: every TCP stream performs a fresh ephemeral X25519 exchange (`ee`) mixed into `HKDF-SHA256` alongside `K_root`, `nonce_i`, and `nonce_r`. Secret files must be `0600` regular non-zero canonical Base64 files; self-pins and inline JSON secrets fail closed; all ephemeral keys and plaintext scratch buffers are erased with `OPENSSL_cleanse`; secret values and file paths never appear in error strings or logs.
 
 ## 9. Testing
 
 | Test | Covers |
 |---|---|
-| `nitrogen_noise_and_session` | Deterministic worked wire vector (`handshake_hash`, `OPEN`, `OPEN_OK`, `PING`, `1,379`-byte `05 61` IP record), all 4 `IK`/`IKpsk2` x `ChaChaPoly`/`AESGCM` suites, AD tamper and pin/PSK mismatch rejection, short-write ciphertext retention, `0600` secret file permission/canonical-Base64/redaction checks, `LinkDefaults`, `64 KiB`+`120 KiB` BGP streaming, IPv4/IPv6 fragment & extension-header striping, hitless `slot = 0` key rotation preserving `session_epoch()`, landing endpoint pinning, `telemetryRouting` RTT sampling, `streams: 0` single-connection multiplexing, and pre/post-`stop()` descriptor parity |
-| `nitrogen_ipsec` | RFC 9329 `IKETCP` framing, RFC 7296 IKEv2 (`AES-256-GCM`, `ChaCha20-Poly1305`, `P-256`, `X25519`), PSK / Ed25519 / X.509 CA authentication, RFC 7383 `SKF` encrypted fragmentation, `GM/T 0022-2023` ShangMi (`sm2p256v1`, `HMAC-SM3`, `SM4-GCM`, `SM4-CBC`), external `GM/T 0015` dual-cert PKI and deterministic direct-key synthesis, RFC 4303 direct tunnel-mode ESP (`NextHdr` `4`, `41`, `59`, `253` padding), in-band `CREATE_CHILD_SA` Child/IKE SA rekeying, and RFC 7296 §2.4 `INFORMATIONAL` DPD |
-| `nitrogen_link_e2e` | End-to-end single-stream `ipsec-tcp`, multi-stream dual-key `gm-ipsec-tcp`, and 3-server upstream-assisted NAT1 P2P hole-punched `noise` lateral BGP peering (`p2pAssist` + `links.<name>.p2p`) with direct peer-to-peer IPv4/IPv6 overlay forwarding and descriptor parity |
+| `nitrogen_carrier_and_session` | `1.1 MiB` empirical wire statistics (`mean popcount` in `[3.15, 3.38)`, `> 70%` printable ASCII, `<= 7.30` Shannon entropy, all `256` byte values `0x00..0xFF` populated, uniform `len % 8` coverage across `0..7` on handshakes, small ACKs, and `16 KiB` bulk batches, `>= 36` B contiguous printable runs, 2..3-chunk non-8-aligned handshake write segmentation, zero TLS/HTTP/SSH/IKETCP prefixes), keyed `15-to-17` non-invertibility, zero-response rejection on preamble/body/suffix tampering and `M1` replay, extreme short-write/read chunking, `0600` secret redaction, `128 KiB` BGP streaming across hitless `rekeySeconds: 1` rotation, and FD parity |
+| `nitrogen_link_e2e` | End-to-end single-stream `pskFile` link (`streams: 0`), multi-stream hybrid `X25519 + pskFile` link (`streams: 2`), and 3-server upstream-assisted NAT1/IPv6 P2P hole-punched lateral BGP peering (`p2pAssist` + `links.<name>.p2p`) |
+| `nitrogen_reliability` | `GF(2^8)` split-nibble SIMD vs polynomial reference, variable-length 4-erasure Cauchy RS matrix recovery, dual-slot `450 ms` TCP freeze fault injection with `0%` loss and `< 5 ms` recovery, bounded `5 ms` gap expiry, adaptive `1+1` PRP + Cauchy FEC in both low-entropy and nested raw modes, and multi-landing `stripeLandings` + hitless `slot = 0` failover |
 
 ## 10. Performance
 
-Native `noise` adds `19` wire bytes per forwarded IP packet (`2`-byte length AD, `1`-byte encrypted kind, `16`-byte AEAD tag) with one AEAD operation per record and zero IKE control overhead. Direct tunnel-mode ESP on `ipsec-tcp` and `gm-ipsec-tcp` adds `36..39` wire bytes per IP packet (`78` bytes outer frame for a `40`-byte TCP ACK; `1,398` bytes for a `1,360`-byte IP packet) with zero inner Nitrogen header bytes. Flow selection uses a fixed `4,096`-entry 4-way set-associative SipHash-2-4 cache with zero steady-state heap allocations in the lookup path; see [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared measurement methodology and socket tuning parameters.
+`LowEntropyTable::encode_groups` unpacks two `56`-bit halves into sixteen `7`-bit lanes in 3 64-bit SWAR masks/shifts, translates all 16 low-entropy symbols in one ARM64 NEON `vqtbl4q_u8` dual-table pass, and splices the 15th raw encrypted byte into `raw_pos_at(frame_seq, g)` via branchless `vextq_u8` + `vbslq_u8` (`13.33%` body expansion; `0%` when `lowEntropy: false`); `decode_groups` extracts all 16 low-entropy lanes in a single `vbslq_u8` blend and validates/translates all 256 byte values via four quadrant `vqtbl4q_u8` register lookups + `vminvq_u8`. Under bulk traffic, `run_slot_tx` coalesces up to `32` queued packets (`<= 16,432` B) per AEAD seal and `write()` syscall while keeping `0 us` hold on sparse single packets.

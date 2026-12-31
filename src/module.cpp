@@ -1,5 +1,5 @@
-// Nitrogen module entry point: authenticated router-to-router peer links
-// (`noise`, `ipsec-tcp`, and `gm-ipsec-tcp`). See docs/design.md.
+// Nitrogen module entry point: authenticated low-entropy polymorphic TCP peer
+// links for MP-BGP and IPv4/IPv6 routing. See docs/design.md.
 
 #include "kerlico/module/module.hpp"
 #include "session.hpp"

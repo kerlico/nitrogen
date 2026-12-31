@@ -1,10 +1,11 @@
 # kerlico/nitrogen
 
-Encrypted router-to-router peer links for [Kerlico](https://github.com/kerlico/kerlico), carrying IPv4/IPv6 transit packets and an in-band MP-BGP byte channel over direct TCP, an existing landing, or opt-in upstream-assisted P2P hole punching:
+Low-entropy, signature-free TCP router-to-router peer links for [Kerlico](https://github.com/kerlico/kerlico), carrying IPv4/IPv6 transit packets and an in-band MP-BGP byte channel over direct TCP, an existing landing, or opt-in upstream-assisted P2P hole punching:
 
-- **Native `noise` framing**: Noise Protocol Framework rev 34 (`Noise_IK` and `Noise_IKpsk2` with X25519, ChaCha20-Poly1305 or AES-256-GCM, and SHA-256), 19-byte record overhead, multi-stream keyed 5-tuple / fragment-ID rendezvous striping, and hitless control-slot replacement.
-- **Enterprise `ipsec-tcp` framing**: user-space RFC 9329 (`IKETCP`) + RFC 7296 IKEv2 + RFC 7383 `SKF` encrypted fragmentation + RFC 4303 direct tunnel-mode ESP with zero cleartext domain names or certificates, in-band `CREATE_CHILD_SA` rekeying, and RFC 7296 §2.4 `INFORMATIONAL` DPD.
-- **ShangMi `gm-ipsec-tcp` framing**: `GM/T 0022-2023` IKEv2 and tunnel-mode ESP over RFC 9329 `IKETCP` (`sm2p256v1`, `PRF_HMAC_SM3`, `SM4-GCM` / `SM4-CBC`), supporting both external `GM/T 0015` dual-certificate PKI and deterministic in-memory dual-SM2 key pinning.
+- **Session-keyed `15-to-17` hybrid low-entropy codec and sandwich framing**: maps 14 of every 15 encrypted bytes through a ChaCha20-permuted 128-symbol low-Hamming-weight / printable-ASCII alphabet (`mean popcount = 3.25`) while splicing the 15th encrypted byte into a frame-sequence-mixed keyed lane `0..16` (`13.33%` body expansion, `mean popcount ~ 3.29 < 3.40`, `> 71%` printable/whitespace ASCII, full 256-byte histogram coverage across `0x00..0xFF`), paired with 1-byte-granularity outer printable-ASCII suffixes so wire frames carry zero mod-8/mod-17 alignment bias and zero TLS, HTTP, SNI, certificate, or fixed magic headers.
+- **1-RTT PFS handshake, initial TCP write segmentation, and silent probe draining**: ephemeral X25519 key exchange pre-authenticated under pinned static X25519 keys and/or a 32-byte PSK (`K_root`), using a 12-byte sanitized printable-ASCII preamble salt to derive a fresh one-time handshake codec, authenticated `36..99` B printable-ASCII trailing suffixes, non-8-aligned back-to-back initial TCP write segmentation, `±300 s` timestamp + two-epoch `4,096`-slot `nonce_i` replay protection, and zero-response tarpit draining against invalid or replayed probes.
+- **Multi-packet `16 KiB` batch coalescing and hitless multi-stream session mux**: hardware `AES-256-GCM` (default) or `ChaCha20-Poly1305` batching up to `32` queued records (`16,432` B) into one ChaCha20-masked 24-bit header frame (`0 us` hold on single packets), `1 + N` SipHash-2-4 rendezvous striping, and hitless `slot = 0` key rotation preserving `BgpByteChannel` epochs.
+- **Opt-in `5 ms` hitless reliability (`reliability`)**: zero-hold systematic `GF(2^8)` Cauchy Reed-Solomon erasure coding (`K` data + `M` parity shards with NEON/SSSE3 split-nibble SIMD), `1+1` active-active parallel duplication for interactive packets, a `65,536`-packet deduplication bitmap with a bounded `5 ms` in-order playout ring, queue rescue, and multi-landing carrier striping.
 
 Link protocol alias: `nitrogen`. Inbound / landing roles: none (`links.<name>` only).
 
@@ -19,7 +20,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 ## Documentation
 
-- [docs/design.md](docs/design.md): wire formats, handshake sequences, session state machine, data plane, configuration, and security notes.
+- [docs/design.md](docs/design.md): wire format, `15-to-17` low-entropy algebra, handshake sequence, session state machine, data plane, configuration, and security notes.
 - [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md): overall server and MP-BGP routing architecture.
 
 ## License
