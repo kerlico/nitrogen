@@ -35,6 +35,7 @@ inline constexpr size_t kBgpTxRingCapacity = 65536;        // 64 KiB unacknowled
 inline constexpr size_t kBgpRxQueueCapacity = 262144;      // 256 KiB bounded RX queue
 inline constexpr size_t kMaxBgpRecordPayload = 16375;      // 8B offset + 16375B = 16383B
 inline constexpr size_t kMaxPendingHandshakes = 32;        // per listener
+inline constexpr size_t kMaxPendingHandshakesPerIp = 8;    // per source IP
 
 struct AllowCidrRule {
     uint8_t family{0};  // 4 or 6
@@ -43,14 +44,27 @@ struct AllowCidrRule {
     std::array<uint8_t, 16> mask{};
 
     bool matches(uint8_t peer_family, const uint8_t* peer_bytes) const noexcept {
-        if (family != peer_family) return false;
-        const size_t n = (family == 4) ? 4 : 16;
-        for (size_t i = 0; i < n; ++i) {
-            if ((peer_bytes[i] & mask[i]) != net[i]) return false;
+        if (family == peer_family) {
+            const size_t n = (family == 4) ? 4 : 16;
+            for (size_t i = 0; i < n; ++i) {
+                if ((peer_bytes[i] & mask[i]) != net[i]) return false;
+            }
+            return true;
         }
-        return true;
+        if (family == 6 && peer_family == 4) {
+            const uint8_t mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF,
+                                        peer_bytes[0], peer_bytes[1], peer_bytes[2], peer_bytes[3]};
+            for (size_t i = 0; i < 16; ++i) {
+                if ((mapped[i] & mask[i]) != net[i]) return false;
+            }
+            return true;
+        }
+        return false;
     }
 };
+
+/// Parses an IPv4, IPv6, or IPv4-mapped IPv6 (`::ffff:a.b.c.d`) literal or CIDR into `out`.
+bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept;
 
 struct ValidatedNitrogenConfig {
     LinkDefaults defaults{};

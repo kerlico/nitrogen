@@ -24,14 +24,15 @@ namespace kerlico::nitrogen {
 
 namespace {
 
-constexpr size_t kMaxHandshakeInnerPadBytes = 90;
-// M1 plaintext: `nonce_i[16] || E_i[32] || ts_sec[8] || inner_pad_len[1]` = 57 B + inner_pad
+constexpr size_t kMaxHandshakeInnerPadBytes = 89;
+// M1 plaintext: `nonce_i[16] || E_i[32] || ts_sec[8] || inner_pad_len[1]` = 57 B + inner_pad[0..89]
 constexpr size_t kM1FixedPlainBytes = 16 + 32 + 8 + 1;
-// M2 plaintext: `nonce_r[16] || E_r[32] || confirm[16] || inner_pad_len[1]` = 65 B + inner_pad
+// M2 plaintext: `nonce_r[16] || E_r[32] || confirm[16] || inner_pad_len[1]` = 65 B + inner_pad[0..89]
 constexpr size_t kM2FixedPlainBytes = 16 + 32 + 16 + 1;
 constexpr size_t kHsBodyOverhead = kCarrierHeaderBytes + kCarrierTagBytes;  // 3 + 16 = 19 B
-constexpr uint32_t kDataHdrCheckNibble = 0x5u;
-constexpr uint32_t kHsHdrCheckBits = 0x1u;  // 2-bit check in bits 22..23
+constexpr uint32_t kDataHdrCheckBits = 0x5u;  // 3-bit check in bits 21..23
+constexpr uint32_t kHsHdrCheckBits = 0x1u;    // 2-bit check in bits 22..23
+constexpr size_t kPrintableAsciiSpan = 95;    // 0x20..0x7E inclusive
 
 int64_t steady_now_ns() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -78,7 +79,7 @@ void write_le64(uint8_t* p, uint64_t v) noexcept {
     }
 }
 
-// Thread-private 16 KiB SIMD ChaCha20 CSPRNG pool (docs/optimization.md §1.6).
+// Thread-private 16 KiB SIMD ChaCha20 CSPRNG pool (cleansed on thread teardown).
 void fast_random_bytes(uint8_t* dst, size_t len) noexcept {
     if (len == 0) return;
     struct ThreadRngPool {
@@ -87,6 +88,11 @@ void fast_random_bytes(uint8_t* dst, size_t len) noexcept {
         size_t pos{16384};
         size_t since_reseed{262144};
         uint32_t counter{0};
+
+        ~ThreadRngPool() {
+            OPENSSL_cleanse(buf, sizeof(buf));
+            OPENSSL_cleanse(key, sizeof(key));
+        }
 
         void generate(uint8_t* out, size_t n) noexcept {
             while (n > 0) {
@@ -115,20 +121,36 @@ void fast_random_bytes(uint8_t* dst, size_t len) noexcept {
     pool.generate(dst, len);
 }
 
+// Unbiased integer in `[0, max_inclusive]` via Lemire rejection.
 uint32_t fast_random_bounded(uint32_t max_inclusive) noexcept {
     if (max_inclusive == 0) return 0;
-    uint16_t r = 0;
-    fast_random_bytes(reinterpret_cast<uint8_t*>(&r), sizeof(r));
-    return (static_cast<uint32_t>(r) * (max_inclusive + 1u)) >> 16;
+    if (max_inclusive == std::numeric_limits<uint32_t>::max()) {
+        uint32_t r = 0;
+        fast_random_bytes(reinterpret_cast<uint8_t*>(&r), sizeof(r));
+        return r;
+    }
+    const uint32_t bound = max_inclusive + 1u;
+    const uint32_t threshold = (0u - bound) % bound;
+    for (;;) {
+        uint32_t r = 0;
+        fast_random_bytes(reinterpret_cast<uint8_t*>(&r), sizeof(r));
+        const uint64_t prod = static_cast<uint64_t>(r) * static_cast<uint64_t>(bound);
+        if (static_cast<uint32_t>(prod) >= threshold) {
+            return static_cast<uint32_t>(prod >> 32);
+        }
+    }
 }
 
-// Fills `out[0..len)` with low-popcount printable ASCII characters (`[0x20..0x7E]`,
-// `mean popcount = 3.17`) for 1-byte-granularity outer frame suffixes.
+// Fills `out[0..len)` uniformly across full printable ASCII `[0x20..0x7E]`
+// (95 characters), with optional `\r\n` line termination.
 void fill_printable_suffix(uint8_t* out, size_t len) noexcept {
     if (len == 0) return;
-    fast_random_bytes(out, len);
     for (size_t i = 0; i < len; ++i) {
-        out[i] = kPrintableSuffixAlphabet[out[i] & 0x3Fu];
+        out[i] = static_cast<uint8_t>(0x20u + fast_random_bounded(kPrintableAsciiSpan - 1u));
+    }
+    if (len >= 4 && (fast_random_bounded(3u) == 0u)) {
+        out[len - 2] = '\r';
+        out[len - 1] = '\n';
     }
 }
 
@@ -142,12 +164,8 @@ void generate_handshake_preamble(bool low_entropy, uint8_t out[kCarrierPreambleB
         fast_random_bytes(out, kCarrierPreambleBytes);
         return;
     }
-    uint8_t rnd[kCarrierPreambleBytes * 2];
-    fast_random_bytes(rnd, sizeof(rnd));
     for (size_t i = 0; i < kCarrierPreambleBytes; ++i) {
-        const uint16_t r16 =
-            static_cast<uint16_t>(rnd[2 * i]) | (static_cast<uint16_t>(rnd[2 * i + 1]) << 8);
-        out[i] = static_cast<uint8_t>(0x21u + ((static_cast<uint32_t>(r16) * 94u) >> 16));
+        out[i] = static_cast<uint8_t>(0x21u + fast_random_bounded(93u));
     }
     static constexpr const char* kForbidden4[] = {
         "GET ", "POST", "PUT ", "HEAD", "HTTP", "PRI ",
@@ -297,13 +315,19 @@ bool derive_pre_handshake_root(CarrierLinkConfig& cfg, std::string& error) {
         error = "root key expansion failed";
         return false;
     }
+    const std::span<const uint8_t, 32> codec_secret =
+        cfg.has_psk ? std::span<const uint8_t, 32>(cfg.psk)
+                    : std::span<const uint8_t, 32>(cfg.root_key);
+    cfg.link_codec = LowEntropyTable::from_psk(codec_secret);
     cfg.root_ready = true;
     return true;
 }
 
 // Derives per-connection handshake AEAD key, 24-bit header mask, outer-suffix key,
-// and fresh one-time `LowEntropyTable` from `(root_key, preamble12, info)`.
+// and fresh one-time `LowEntropyTable` (permuting the link's PSK-derived 128-symbol
+// `link_alphabet`) from `(root_key, preamble12, info)`.
 bool derive_handshake_packet_keys(const std::array<uint8_t, 32>& root_key,
+                                  const std::array<uint8_t, 128>& link_alphabet,
                                   const uint8_t preamble[kCarrierPreambleBytes],
                                   std::span<const uint8_t> info,
                                   bool low_entropy,
@@ -332,7 +356,7 @@ bool derive_handshake_packet_keys(const std::array<uint8_t, 32>& root_key,
     if (low_entropy) {
         std::array<uint8_t, 32> ck{};
         std::memcpy(ck.data(), mat + 35, 32);
-        out_codec.init_keyed(ck);
+        out_codec.init_keyed(ck, link_alphabet);
         OPENSSL_cleanse(ck.data(), ck.size());
     }
     std::memcpy(out_suffix_key, mat + 67, 32);
@@ -340,24 +364,122 @@ bool derive_handshake_packet_keys(const std::array<uint8_t, 32>& root_key,
     return true;
 }
 
+// Deterministically generates an authenticated handshake trailer suffix:
+// - In `low_entropy` mode, draws unbiased full printable ASCII `[0x20..0x7E]`
+//   characters and appends an optional `\r\n` line terminator when `len >= 38`
+//   (preserving `>= 36` contiguous printable characters).
 void derive_authenticated_handshake_suffix(const uint8_t suffix_key[32],
                                            bool low_entropy,
                                            size_t len,
                                            uint8_t* out) noexcept {
     if (len == 0) return;
-    const uint8_t zeros[128]{};
-    const uint8_t nonce[12]{};
-    CRYPTO_chacha_20(out, zeros, len, suffix_key, nonce, 0);
-    if (low_entropy) {
-        for (size_t i = 0; i < len; ++i) {
-            out[i] = kPrintableSuffixAlphabet[out[i] & 0x3Fu];
-        }
+    if (!low_entropy) {
+        const uint8_t zeros[128]{};
+        const uint8_t nonce[12]{};
+        CRYPTO_chacha_20(out, zeros, len, suffix_key, nonce, 0);
+        return;
     }
+
+    uint8_t stream[640]{};
+    const uint8_t zeros[sizeof(stream)]{};
+    const uint8_t nonce[12]{};
+    CRYPTO_chacha_20(stream, zeros, sizeof(stream), suffix_key, nonce, 0);
+
+    size_t cursor = 0;
+    const uint32_t bound = static_cast<uint32_t>(kPrintableAsciiSpan);
+    const uint32_t threshold = (0u - bound) % bound;
+    for (size_t i = 0; i < len; ++i) {
+        uint32_t sym = 0;
+        while (cursor + 4 <= sizeof(stream)) {
+            const uint32_t r = static_cast<uint32_t>(stream[cursor]) |
+                               (static_cast<uint32_t>(stream[cursor + 1]) << 8) |
+                               (static_cast<uint32_t>(stream[cursor + 2]) << 16) |
+                               (static_cast<uint32_t>(stream[cursor + 3]) << 24);
+            cursor += 4;
+            const uint64_t prod = static_cast<uint64_t>(r) * static_cast<uint64_t>(bound);
+            if (static_cast<uint32_t>(prod) >= threshold) {
+                sym = static_cast<uint32_t>(prod >> 32);
+                break;
+            }
+        }
+        out[i] = static_cast<uint8_t>(0x20u + sym);
+    }
+    if (len >= 38 && cursor < sizeof(stream) && (stream[cursor] & 1u) != 0) {
+        out[len - 2] = '\r';
+        out[len - 1] = '\n';
+    }
+    OPENSSL_cleanse(stream, sizeof(stream));
 }
 
 bool read_exact_blocking(InboundStream& io, uint8_t* dst, size_t n, std::string& error) {
     size_t got = 0;
     while (got < n) {
+        try {
+            const size_t r = io.read(dst + got, n - got);
+            if (r == 0) {
+                error = "unexpected EOF";
+                return false;
+            }
+            got += r;
+        } catch (const OpenError& e) {
+            if (e.kind == OpenError::Kind::Again) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            error = "handshake read error";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_exact_until(InboundStream& io,
+                      uint8_t* dst,
+                      size_t n,
+                      std::chrono::steady_clock::time_point deadline,
+                      std::string& error) {
+    const int rfd = io.splice_read_fd();
+    size_t got = 0;
+    while (got < n) {
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now())
+                                .count();
+        if (rem_ms <= 0) {
+            error = "handshake read timed out";
+            return false;
+        }
+        const int slice_ms = static_cast<int>(std::min<int64_t>(rem_ms, 50));
+        if (rfd >= 0) {
+            pollfd pfd{rfd, POLLIN, 0};
+            const int rc = ::poll(&pfd, 1, slice_ms);
+            if (rc == 0) continue;
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                error = "handshake poll failed";
+                return false;
+            }
+        } else {
+            try {
+                const int64_t sr = io.read_sniff(dst + got, n - got, slice_ms);
+                if (sr > 0) {
+                    got += static_cast<size_t>(sr);
+                    continue;
+                }
+                if (sr == 0) {
+                    error = "unexpected EOF";
+                    return false;
+                }
+                if (sr == -1) {
+                    continue;
+                }
+                // sr == -2: stream does not implement timed read_sniff; fall through to read().
+            } catch (const OpenError& e) {
+                if (e.kind == OpenError::Kind::Again) continue;
+                error = "handshake read error";
+                return false;
+            }
+        }
+
         try {
             const size_t r = io.read(dst + got, n - got);
             if (r == 0) {
@@ -383,14 +505,8 @@ bool write_all_blocking(InboundStream& io, std::span<const uint8_t> data, std::s
         try {
             const size_t w = io.write(data.data() + sent, data.size() - sent);
             if (w == 0) {
-                int wfd = io.splice_write_fd();
-                if (wfd >= 0) {
-                    pollfd pfd{wfd, POLLOUT, 0};
-                    (void)::poll(&pfd, 1, 10);
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-                continue;
+                error = "handshake write closed";
+                return false;
             }
             sent += w;
         } catch (const OpenError& e) {
@@ -411,9 +527,9 @@ bool write_all_blocking(InboundStream& io, std::span<const uint8_t> data, std::s
     return true;
 }
 
-// Splits initial handshake message into 2 or 3 non-8-byte-aligned back-to-back TCP writes
-// (zero artificial sleep stall) when `fragment == true` so stateless single-segment filters
-// never observe a fixed first-write size template.
+// Splits initial handshake message into 2 or 3 back-to-back TCP writes across
+// multiple-of-8 integer ranges (`16..55` B and `24..63` B, with zero mod-8 hole)
+// when `fragment == true`.
 bool write_handshake_segmented(InboundStream& io,
                                std::span<const uint8_t> data,
                                bool fragment,
@@ -422,14 +538,12 @@ bool write_handshake_segmented(InboundStream& io,
         return write_all_blocking(io, data, error);
     }
     const bool three_parts = (fast_random_bounded(1) == 1) && (data.size() >= 140);
-    size_t c1 = 19 + fast_random_bounded(34);  // 19..53 B
-    if ((c1 & 7u) == 0) ++c1;
+    const size_t c1 = 16 + fast_random_bounded(39);  // 16..55 B (40 consecutive ints = 5 * 8)
     if (!three_parts) {
         if (!write_all_blocking(io, data.subspan(0, c1), error)) return false;
         return write_all_blocking(io, data.subspan(c1), error);
     }
-    size_t c2 = 25 + fast_random_bounded(42);  // 25..67 B
-    if ((c2 & 7u) == 0) ++c2;
+    const size_t c2 = 24 + fast_random_bounded(39);  // 24..63 B (40 consecutive ints = 5 * 8)
     if (c1 + c2 + 17 >= data.size()) {
         if (!write_all_blocking(io, data.subspan(0, c1), error)) return false;
         return write_all_blocking(io, data.subspan(c1), error);
@@ -439,24 +553,37 @@ bool write_handshake_segmented(InboundStream& io,
     return write_all_blocking(io, data.subspan(c1 + c2), error);
 }
 
-// Silently drains an unauthenticated / replayed / malformed connection without sending
-// a single byte back, returning immediately if the peer closes (`EOF`) or on deadline.
-void silent_drain_probe(InboundStream& io, uint32_t max_tarpit_ms) noexcept {
-    if (max_tarpit_ms == 0) return;
+// Silently drains an unauthenticated / replayed / malformed connection until `deadline`
+// without sending a single byte back, returning immediately if the peer closes (`EOF`).
+void silent_drain_probe_until(InboundStream& io,
+                              std::chrono::steady_clock::time_point deadline,
+                              bool enabled) noexcept {
+    if (!enabled) return;
     const int rfd = io.splice_read_fd();
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(max_tarpit_ms);
     uint8_t discard[512];
     while (std::chrono::steady_clock::now() < deadline) {
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now())
+                                .count();
+        if (rem_ms <= 0) break;
+        const int slice_ms = static_cast<int>(std::min<int64_t>(rem_ms, 50));
         if (rfd >= 0) {
-            const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    deadline - std::chrono::steady_clock::now())
-                                    .count();
-            if (rem_ms <= 0) break;
             pollfd pfd{rfd, POLLIN, 0};
-            const int rc = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 50)));
+            const int rc = ::poll(&pfd, 1, slice_ms);
             if (rc == 0) continue;
-            if (rc < 0) break;
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+        } else {
+            try {
+                const int64_t sr = io.read_sniff(discard, sizeof(discard), slice_ms);
+                if (sr > 0) continue;
+                if (sr == 0) break;
+                if (sr == -1) continue;
+            } catch (...) {
+                break;
+            }
         }
         try {
             const size_t n = io.read(discard, sizeof(discard));
@@ -469,7 +596,7 @@ void silent_drain_probe(InboundStream& io, uint32_t max_tarpit_ms) noexcept {
 
 uint8_t choose_aligned_handshake_inner_pad(size_t fixed_body_before_pad,
                                            bool low_entropy) noexcept {
-    const uint8_t target = static_cast<uint8_t>(fast_random_bounded(60));
+    const uint8_t target = static_cast<uint8_t>(fast_random_bounded(75));
     if (!low_entropy) return target;
     const size_t aligned = round_up_multiple_of_15(fixed_body_before_pad + target);
     const size_t pad = aligned - fixed_body_before_pad;
@@ -485,8 +612,9 @@ uint8_t choose_handshake_outer_suffix_len(bool low_entropy) noexcept {
     return static_cast<uint8_t>(fast_random_bounded(15u));  // 0..15 (16 consecutive ints)
 }
 
-// Draws an outer suffix length for post-handshake data frames across a power-of-8-aligned
-// span (`0 .. ((cap + 1) & ~7) - 1`, or `0..cap` if `cap < 7`) so `wire_len % 8` is uniform.
+// Draws an outer suffix length for post-handshake data frames across a multiple-of-17
+// span (`17` or `34` consecutive values: `0..16` or `0..33`) so saturated `15-to-17`
+// frames have uniform `mod 17` residue while covering all `mod 8` residues.
 uint8_t choose_data_outer_suffix_len(bool low_entropy,
                                      uint8_t padding_max,
                                      size_t logical_bytes) noexcept {
@@ -497,12 +625,13 @@ uint8_t choose_data_outer_suffix_len(bool low_entropy,
         return static_cast<uint8_t>(fast_random_bounded(cap));
     }
     const uint32_t clamped = std::min<uint32_t>(padding_max, kCarrierMaxOuterSuffixBytes);
-    const uint32_t aligned_count = (clamped + 1u) & ~7u;  // e.g. 31 -> 32 (`0..31`), 16 -> 16 (`0..15`)
-    const uint32_t span_max = (aligned_count >= 8u) ? (aligned_count - 1u) : clamped;
+    const uint32_t aligned_count = ((clamped + 1u) / 17u) * 17u;  // 33 -> 34 (`0..33`), 16 -> 17 (`0..16`)
+    const uint32_t span_max = (aligned_count >= 17u) ? (aligned_count - 1u) : clamped;
     return static_cast<uint8_t>(fast_random_bounded(span_max));
 }
 
 bool derive_session_directions(const std::array<uint8_t, 32>& root_key,
+                               const std::array<uint8_t, 128>& link_alphabet,
                                const uint8_t ee[32],
                                const uint8_t nonce_i[16],
                                const uint8_t nonce_r[16],
@@ -559,8 +688,8 @@ bool derive_session_directions(const std::array<uint8_t, 32>& root_key,
     auto rx_mask = slice32(rx_m + 32);
     auto rx_codec = slice32(rx_m + 64);
 
-    ok = hs_out.tx.init(cipher, tx_aead, tx_mask, tx_codec, low_entropy) &&
-         hs_out.rx.init(cipher, rx_aead, rx_mask, rx_codec, low_entropy);
+    ok = hs_out.tx.init(cipher, tx_aead, tx_mask, tx_codec, link_alphabet, low_entropy) &&
+         hs_out.rx.init(cipher, rx_aead, rx_mask, rx_codec, link_alphabet, low_entropy);
 
     OPENSSL_cleanse(tx_aead.data(), 32);
     OPENSSL_cleanse(tx_mask.data(), 32);
@@ -717,20 +846,57 @@ void derive_x25519_public(const std::array<uint8_t, kCarrierKeyBytes>& private_k
 
 bool CarrierReplayCache::check_and_insert(
     const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
-    int64_t ts_sec,
+    uint64_t ts_sec) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+    return check_and_insert_locked(nonce, ts_sec, now_sec);
+}
+
+bool CarrierReplayCache::check_and_insert(
+    const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
+    uint64_t ts_sec,
     int64_t now_sec) {
-    const int64_t diff = (now_sec >= ts_sec) ? (now_sec - ts_sec) : (ts_sec - now_sec);
-    if (diff > kCarrierReplayWindowSec) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    return check_and_insert_locked(nonce, ts_sec, now_sec);
+}
+
+bool CarrierReplayCache::check_and_insert_locked(
+    const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
+    uint64_t ts_sec,
+    int64_t now_sec) {
+    if (ts_sec > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+    }
+    if (now_sec < 0 && max_seen_now_sec_ == 0) {
+        return false;
+    }
+    now_sec = std::max(now_sec, max_seen_now_sec_);
+    max_seen_now_sec_ = now_sec;
+
+    const uint64_t now_u = static_cast<uint64_t>(now_sec);
+    const uint64_t diff = (now_u >= ts_sec) ? (now_u - ts_sec) : (ts_sec - now_u);
+    if (diff > static_cast<uint64_t>(kCarrierReplayWindowSec)) {
+        return false;
+    }
 
     const int64_t bucket_id = now_sec / kCarrierReplayWindowSec;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (bucket_id != current_bucket_id_) {
+    if (!initialized_) {
+        initialized_ = true;
+        current_bucket_id_ = bucket_id;
+    } else if (bucket_id != current_bucket_id_) {
         if (bucket_id == current_bucket_id_ + 1) {
+            older_bucket_ = std::move(prev_bucket_);
             prev_bucket_ = std::move(curr_bucket_);
-        } else {
+            curr_bucket_.clear();
+        } else if (bucket_id == current_bucket_id_ + 2) {
+            older_bucket_ = std::move(curr_bucket_);
             prev_bucket_.clear();
+            curr_bucket_.clear();
+        } else {
+            older_bucket_.clear();
+            prev_bucket_.clear();
+            curr_bucket_.clear();
         }
-        curr_bucket_.clear();
         current_bucket_id_ = bucket_id;
     }
 
@@ -740,7 +906,12 @@ bool CarrierReplayCache::check_and_insert(
     for (const auto& seen : prev_bucket_) {
         if (CRYPTO_memcmp(seen.data(), nonce.data(), nonce.size()) == 0) return false;
     }
+    for (const auto& seen : older_bucket_) {
+        if (CRYPTO_memcmp(seen.data(), nonce.data(), nonce.size()) == 0) return false;
+    }
+
     if (curr_bucket_.size() >= kBucketCapacity) {
+        older_bucket_ = std::move(prev_bucket_);
         prev_bucket_ = std::move(curr_bucket_);
         curr_bucket_.clear();
     }
@@ -754,6 +925,7 @@ CarrierLinkConfig::~CarrierLinkConfig() {
     OPENSSL_cleanse(local_static_private.data(), local_static_private.size());
     OPENSSL_cleanse(psk.data(), psk.size());
     OPENSSL_cleanse(root_key.data(), root_key.size());
+    link_codec.cleanse();
 }
 
 bool parse_and_validate_carrier_settings(const std::string& link_name,
@@ -989,6 +1161,32 @@ bool CarrierDirectionState::init(CarrierCipher cipher,
     return true;
 }
 
+bool CarrierDirectionState::init(CarrierCipher cipher,
+                                 const std::array<uint8_t, kCarrierKeyBytes>& aead_key,
+                                 const std::array<uint8_t, kCarrierKeyBytes>& hdr_mask_key,
+                                 const std::array<uint8_t, kCarrierKeyBytes>& codec_key,
+                                 const std::array<uint8_t, 128>& base_alphabet,
+                                 bool low_entropy) noexcept {
+    reset();
+    if (EVP_AEAD_CTX_init(&ctx_, select_evp_aead(cipher), aead_key.data(), aead_key.size(),
+                          kCarrierTagBytes, nullptr) != 1) {
+        EVP_AEAD_CTX_zero(&ctx_);
+        return false;
+    }
+    aead_key_ = aead_key;
+    mask_key_ = hdr_mask_key;
+    cipher_ = cipher;
+    low_entropy_ = low_entropy;
+    mask_block_counter_ = 0;
+    mask_pos_ = mask_buf_.size();
+    counter_.store(0, std::memory_order_relaxed);
+    if (low_entropy_) {
+        codec_.init_keyed(codec_key, base_alphabet);
+    }
+    initialized_ = true;
+    return true;
+}
+
 void CarrierDirectionState::reset() noexcept {
     if (initialized_) {
         EVP_AEAD_CTX_cleanup(&ctx_);
@@ -1036,10 +1234,12 @@ bool CarrierDirectionState::seal(std::span<const uint8_t, kCarrierHeaderBytes> m
     uint8_t nonce[12];
     build_aead_nonce(cipher_, n, nonce);
     size_t out_len = 0;
-    if (EVP_AEAD_CTX_seal(&ctx_, out_ciphertext_and_tag.data(), &out_len,
-                          out_ciphertext_and_tag.size(), nonce, sizeof(nonce), plaintext.data(),
-                          plaintext.size(), masked_hdr_ad.data(), masked_hdr_ad.size()) != 1 ||
-        out_len != out_ciphertext_and_tag.size()) {
+    const int ok = EVP_AEAD_CTX_seal(&ctx_, out_ciphertext_and_tag.data(), &out_len,
+                                     out_ciphertext_and_tag.size(), nonce, sizeof(nonce),
+                                     plaintext.data(), plaintext.size(), masked_hdr_ad.data(),
+                                     masked_hdr_ad.size());
+    OPENSSL_cleanse(nonce, sizeof(nonce));
+    if (ok != 1 || out_len != out_ciphertext_and_tag.size()) {
         return false;
     }
     counter_.store(n + 1, std::memory_order_relaxed);
@@ -1060,10 +1260,12 @@ bool CarrierDirectionState::open(std::span<const uint8_t, kCarrierHeaderBytes> m
     uint8_t nonce[12];
     build_aead_nonce(cipher_, n, nonce);
     size_t out_len = 0;
-    if (EVP_AEAD_CTX_open(&ctx_, out_plaintext.data(), &out_len, out_plaintext.size(), nonce,
-                          sizeof(nonce), ciphertext_and_tag.data(), ciphertext_and_tag.size(),
-                          masked_hdr_ad.data(), masked_hdr_ad.size()) != 1 ||
-        out_len != out_plaintext.size()) {
+    const int ok = EVP_AEAD_CTX_open(&ctx_, out_plaintext.data(), &out_len, out_plaintext.size(),
+                                     nonce, sizeof(nonce), ciphertext_and_tag.data(),
+                                     ciphertext_and_tag.size(), masked_hdr_ad.data(),
+                                     masked_hdr_ad.size());
+    OPENSSL_cleanse(nonce, sizeof(nonce));
+    if (ok != 1 || out_len != out_plaintext.size()) {
         return false;
     }
     counter_.store(n + 1, std::memory_order_relaxed);
@@ -1079,8 +1281,21 @@ CarrierSession::CarrierSession(CarrierHandshakeOutput&& hs) noexcept {
 }
 
 CarrierSession::~CarrierSession() {
+    OPENSSL_cleanse(transcript_id_.data(), transcript_id_.size());
     if (!tx_plain_scratch_.empty()) {
         OPENSSL_cleanse(tx_plain_scratch_.data(), tx_plain_scratch_.size());
+    }
+    if (!tx_raw_scratch_.empty()) {
+        OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
+    }
+    if (!pending_tx_wire_.empty()) {
+        OPENSSL_cleanse(pending_tx_wire_.data(), pending_tx_wire_.size());
+    }
+    if (!rx_stream_buf_.empty()) {
+        OPENSSL_cleanse(rx_stream_buf_.data(), rx_stream_buf_.size());
+    }
+    if (!rx_raw_scratch_.empty()) {
+        OPENSSL_cleanse(rx_raw_scratch_.data(), rx_raw_scratch_.size());
     }
     if (!rx_plain_scratch_.empty()) {
         OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
@@ -1099,11 +1314,14 @@ CarrierSession& CarrierSession::operator=(CarrierSession&& other) noexcept {
     tx_ = std::move(other.tx_);
     rx_ = std::move(other.rx_);
     transcript_id_ = other.transcript_id_;
+    OPENSSL_cleanse(other.transcript_id_.data(), other.transcript_id_.size());
     padding_max_ = other.padding_max_;
     activated_ns_ = other.activated_ns_;
     last_rx_authenticated_ns_.store(
         other.last_rx_authenticated_ns_.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
+    rx_failed_ = other.rx_failed_;
+    pending_unacked_retry_ = other.pending_unacked_retry_;
     tx_plain_scratch_ = std::move(other.tx_plain_scratch_);
     tx_raw_scratch_ = std::move(other.tx_raw_scratch_);
     pending_tx_wire_ = std::move(other.pending_tx_wire_);
@@ -1115,6 +1333,8 @@ CarrierSession& CarrierSession::operator=(CarrierSession&& other) noexcept {
     rx_unpacked_queue_ = std::move(other.rx_unpacked_queue_);
     other.pending_tx_offset_ = 0;
     other.rx_stream_head_ = 0;
+    other.rx_failed_ = false;
+    other.pending_unacked_retry_ = false;
     return *this;
 }
 
@@ -1122,14 +1342,26 @@ void CarrierSession::adopt(CarrierHandshakeOutput&& hs) noexcept {
     tx_ = std::move(hs.tx);
     rx_ = std::move(hs.rx);
     transcript_id_ = hs.transcript_id;
+    OPENSSL_cleanse(hs.transcript_id.data(), hs.transcript_id.size());
     padding_max_ = hs.padding_max;
     const int64_t now = steady_now_ns();
     activated_ns_ = now;
     last_rx_authenticated_ns_.store(now, std::memory_order_relaxed);
-    pending_tx_wire_.clear();
+    rx_failed_ = false;
+    pending_unacked_retry_ = false;
+    if (!pending_tx_wire_.empty()) {
+        OPENSSL_cleanse(pending_tx_wire_.data(), pending_tx_wire_.size());
+        pending_tx_wire_.clear();
+    }
     pending_tx_offset_ = 0;
-    rx_stream_buf_.clear();
+    if (!rx_stream_buf_.empty()) {
+        OPENSSL_cleanse(rx_stream_buf_.data(), rx_stream_buf_.size());
+        rx_stream_buf_.clear();
+    }
     rx_stream_head_ = 0;
+    for (auto& rec : rx_unpacked_queue_) {
+        if (!rec.body.empty()) OPENSSL_cleanse(rec.body.data(), rec.body.size());
+    }
     rx_unpacked_queue_.clear();
 }
 
@@ -1154,9 +1386,6 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
         return false;
     }
 
-    // Apply random inner jitter on small frames (< 512 B) and an outer 1-byte-granularity
-    // printable-ASCII suffix across a multiple-of-8 length span so neither small packets
-    // nor full 16 KiB batches exhibit mod-8 or mod-17 wire alignment.
     size_t extra_inner_pad = 0;
     if (padding_max_ > 0 && logical_bytes < 512) {
         const uint32_t cap = static_cast<uint32_t>(
@@ -1206,8 +1435,8 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
     tx_raw_scratch_.resize(raw_frame_len);
     const uint64_t frame_seq = tx_.counter();
     const uint32_t hdr24 = (static_cast<uint32_t>(plain_len) & 0x7FFFu) |
-                           ((static_cast<uint32_t>(outer_suffix_len) & 0x1Fu) << 15) |
-                           (kDataHdrCheckNibble << 20);
+                           ((static_cast<uint32_t>(outer_suffix_len) & 0x3Fu) << 15) |
+                           (kDataHdrCheckBits << 21);
     const uint32_t masked_hdr24 = hdr24 ^ tx_.consume_header_mask24();
     write_be24(tx_raw_scratch_.data(), masked_hdr24);
 
@@ -1218,6 +1447,7 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
                                                     plain_len + kCarrierTagBytes));
     OPENSSL_cleanse(tx_plain_scratch_.data(), tx_plain_scratch_.size());
     if (!sealed) {
+        OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
         error = "carrier AEAD seal failed or frame budget exhausted";
         return false;
     }
@@ -1237,20 +1467,28 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
             fast_random_bytes(wire_out.data() + raw_frame_len, outer_suffix_len);
         }
     }
+    OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
     return true;
 }
 
-CarrierWriteStatus CarrierSession::flush_pending_tx(InboundStream& io, std::string& error) {
+CarrierWriteStatus CarrierSession::flush_pending_tx(InboundStream& io,
+                                                    std::string& error,
+                                                    size_t* wire_bytes_out) {
+    size_t written_now = 0;
     while (pending_tx_offset_ < pending_tx_wire_.size()) {
         const uint8_t* ptr = pending_tx_wire_.data() + pending_tx_offset_;
         const size_t rem = pending_tx_wire_.size() - pending_tx_offset_;
         try {
             const size_t n = io.write(ptr, rem);
             if (n == 0) {
-                return CarrierWriteStatus::Again;
+                if (wire_bytes_out != nullptr) *wire_bytes_out = written_now;
+                error = "carrier stream write closed";
+                return CarrierWriteStatus::Error;
             }
             pending_tx_offset_ += n;
+            written_now += n;
         } catch (const OpenError& e) {
+            if (wire_bytes_out != nullptr) *wire_bytes_out = written_now;
             if (e.kind == OpenError::Kind::Again) {
                 return CarrierWriteStatus::Again;
             }
@@ -1258,38 +1496,102 @@ CarrierWriteStatus CarrierSession::flush_pending_tx(InboundStream& io, std::stri
             return CarrierWriteStatus::Error;
         }
     }
-    pending_tx_wire_.clear();
+    if (!pending_tx_wire_.empty()) {
+        OPENSSL_cleanse(pending_tx_wire_.data(), pending_tx_wire_.size());
+        pending_tx_wire_.clear();
+    }
     pending_tx_offset_ = 0;
+    pending_unacked_retry_ = false;
+    if (wire_bytes_out != nullptr) *wire_bytes_out = written_now;
     return CarrierWriteStatus::Ok;
 }
 
 CarrierWriteStatus CarrierSession::send_batch(InboundStream& io,
                                               std::span<const LogicalRecordView> records,
                                               size_t* wire_bytes_out,
-                                              std::string& error) {
+                                              std::string& error,
+                                              size_t* records_consumed_out) {
+    if (wire_bytes_out != nullptr) *wire_bytes_out = 0;
+    if (records_consumed_out != nullptr) *records_consumed_out = 0;
+
+    // Never encode a new frame while `pending_tx_wire_` is non-empty:
+    // - If a caller that omitted `records_consumed_out` is retrying after `Again`,
+    //   completing the pending flush returns `Ok` without re-sealing/duplicating `records`.
+    // - If a caller passes `records_consumed_out`, `*records_consumed_out` remains `0`
+    //   if `pending_tx_wire_` cannot be drained first.
     if (has_pending_tx()) {
-        const CarrierWriteStatus st = flush_pending_tx(io, error);
-        if (st != CarrierWriteStatus::Ok) return st;
+        const bool completing_unacked_retry =
+            (records_consumed_out == nullptr && pending_unacked_retry_);
+        size_t flushed_pre = 0;
+        const CarrierWriteStatus st = flush_pending_tx(io, error, &flushed_pre);
+        if (wire_bytes_out != nullptr) *wire_bytes_out += flushed_pre;
+        if (st != CarrierWriteStatus::Ok || completing_unacked_retry) {
+            return st;
+        }
     }
+
     if (!seal_batch(records, pending_tx_wire_, error)) {
         pending_tx_wire_.clear();
         pending_tx_offset_ = 0;
+        pending_unacked_retry_ = false;
         return CarrierWriteStatus::Error;
     }
-    if (wire_bytes_out != nullptr) {
-        *wire_bytes_out = pending_tx_wire_.size();
-    }
     pending_tx_offset_ = 0;
-    return flush_pending_tx(io, error);
+    if (records_consumed_out != nullptr) {
+        *records_consumed_out = records.size();
+    }
+
+    size_t flushed_now = 0;
+    const CarrierWriteStatus st = flush_pending_tx(io, error, &flushed_now);
+    if (wire_bytes_out != nullptr) {
+        *wire_bytes_out += flushed_now;
+    }
+    if (st == CarrierWriteStatus::Again && records_consumed_out == nullptr) {
+        pending_unacked_retry_ = true;
+    }
+    return st;
 }
 
 CarrierWriteStatus CarrierSession::send_record(InboundStream& io,
                                                uint8_t kind,
                                                std::span<const uint8_t> body,
                                                size_t* wire_bytes_out,
-                                               std::string& error) {
+                                               std::string& error,
+                                               bool* record_consumed_out) {
     const LogicalRecordView view{kind, body};
-    return send_batch(io, std::span<const LogicalRecordView>(&view, 1), wire_bytes_out, error);
+    if (record_consumed_out == nullptr) {
+        return send_batch(io, std::span<const LogicalRecordView>(&view, 1), wire_bytes_out, error,
+                          nullptr);
+    }
+    size_t n_consumed = 0;
+    const CarrierWriteStatus st = send_batch(io, std::span<const LogicalRecordView>(&view, 1),
+                                             wire_bytes_out, error, &n_consumed);
+    *record_consumed_out = (n_consumed == 1);
+    return st;
+}
+
+bool CarrierSession::fail_rx_permanently(std::string& error, const char* reason) noexcept {
+    rx_failed_ = true;
+    rx_.reset();
+    if (!rx_stream_buf_.empty()) {
+        OPENSSL_cleanse(rx_stream_buf_.data(), rx_stream_buf_.size());
+        rx_stream_buf_.clear();
+    }
+    rx_stream_head_ = 0;
+    if (!rx_raw_scratch_.empty()) {
+        OPENSSL_cleanse(rx_raw_scratch_.data(), rx_raw_scratch_.size());
+        rx_raw_scratch_.clear();
+    }
+    if (!rx_plain_scratch_.empty()) {
+        OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
+        rx_plain_scratch_.clear();
+    }
+    for (auto& rec : rx_unpacked_queue_) {
+        if (!rec.body.empty()) OPENSSL_cleanse(rec.body.data(), rec.body.size());
+    }
+    rx_unpacked_queue_.clear();
+    error = reason;
+    return false;
 }
 
 bool CarrierSession::fill_rx_bytes(InboundStream& io, size_t needed, std::string& error) {
@@ -1308,6 +1610,7 @@ bool CarrierSession::fill_rx_bytes(InboundStream& io, size_t needed, std::string
         try {
             const size_t r = io.read(tmp, sizeof(tmp));
             if (r == 0) {
+                OPENSSL_cleanse(tmp, sizeof(tmp));
                 error = "carrier stream EOF";
                 return false;
             }
@@ -1317,10 +1620,12 @@ bool CarrierSession::fill_rx_bytes(InboundStream& io, size_t needed, std::string
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
+            OPENSSL_cleanse(tmp, sizeof(tmp));
             error = "carrier stream read failed";
             return false;
         }
     }
+    OPENSSL_cleanse(tmp, sizeof(tmp));
     return true;
 }
 
@@ -1330,6 +1635,10 @@ bool CarrierSession::receive_record(InboundStream& io,
                                     size_t* wire_bytes_out,
                                     std::string& error) {
     if (wire_bytes_out != nullptr) *wire_bytes_out = 0;
+    if (rx_failed_) {
+        error = "carrier receive stream permanently failed";
+        return false;
+    }
 
     if (!rx_unpacked_queue_.empty()) {
         DecodedLogicalRecord front = std::move(rx_unpacked_queue_.front());
@@ -1341,8 +1650,7 @@ bool CarrierSession::receive_record(InboundStream& io,
 
     const uint64_t frame_seq = rx_.counter();
     if (frame_seq >= kCarrierHardFrameLimit) {
-        error = "carrier hard receive frame limit reached";
-        return false;
+        return fail_rx_permanently(error, "carrier hard receive frame limit reached");
     }
 
     constexpr size_t kFrameOverhead = kCarrierHeaderBytes + kCarrierTagBytes;  // 19 B
@@ -1356,50 +1664,53 @@ bool CarrierSession::receive_record(InboundStream& io,
         uint8_t first_raw[kLowEntropyRawGroupBytes];
         if (!rx_.codec().decode_groups(frame_seq, 0, rx_stream_buf_.data() + rx_stream_head_, 1,
                                        first_raw)) {
-            error = "invalid low-entropy wire symbol";
-            return false;
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
+            return fail_rx_permanently(error, "invalid low-entropy wire symbol");
         }
         const uint32_t hdr24 = read_be24(first_raw) ^ rx_.peek_header_mask24();
-        if (((hdr24 >> 20) & 0x0Fu) != kDataHdrCheckNibble) {
-            error = "invalid carrier frame header check";
-            return false;
+        if (((hdr24 >> 21) & 0x07u) != kDataHdrCheckBits) {
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
+            return fail_rx_permanently(error, "invalid carrier frame header check");
         }
         plain_len = static_cast<size_t>(hdr24 & 0x7FFFu);
-        outer_suffix_len = static_cast<size_t>((hdr24 >> 15) & 0x1Fu);
+        outer_suffix_len = static_cast<size_t>((hdr24 >> 15) & 0x3Fu);
         raw_frame_len = plain_len + kFrameOverhead;
         if (plain_len < kCarrierMinPlaintextBytes || plain_len > kCarrierMaxPlaintextBytes ||
+            outer_suffix_len > kCarrierMaxOuterSuffixBytes ||
             (raw_frame_len % kLowEntropyRawGroupBytes) != 0) {
-            error = "invalid decoded frame length";
-            return false;
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
+            return fail_rx_permanently(error, "invalid decoded frame length");
         }
         const size_t groups = raw_frame_len / kLowEntropyRawGroupBytes;
         const size_t body_wire_len = groups * kLowEntropyWireGroupBytes;
         wire_frame_len = body_wire_len + outer_suffix_len;
-        if (!fill_rx_bytes(io, wire_frame_len, error)) return false;
+        if (!fill_rx_bytes(io, wire_frame_len, error)) {
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
+            return false;
+        }
 
         rx_raw_scratch_.resize(raw_frame_len);
         std::memcpy(rx_raw_scratch_.data(), first_raw, kLowEntropyRawGroupBytes);
+        OPENSSL_cleanse(first_raw, sizeof(first_raw));
         if (groups > 1 &&
             !rx_.codec().decode_groups(
                 frame_seq, 1,
                 rx_stream_buf_.data() + rx_stream_head_ + kLowEntropyWireGroupBytes, groups - 1,
                 rx_raw_scratch_.data() + kLowEntropyRawGroupBytes)) {
-            error = "invalid low-entropy payload symbol";
-            return false;
+            return fail_rx_permanently(error, "invalid low-entropy payload symbol");
         }
     } else {
         if (!fill_rx_bytes(io, kCarrierHeaderBytes, error)) return false;
         const uint32_t hdr24 =
             read_be24(rx_stream_buf_.data() + rx_stream_head_) ^ rx_.peek_header_mask24();
-        if (((hdr24 >> 20) & 0x0Fu) != kDataHdrCheckNibble) {
-            error = "invalid carrier frame header check";
-            return false;
+        if (((hdr24 >> 21) & 0x07u) != kDataHdrCheckBits) {
+            return fail_rx_permanently(error, "invalid carrier frame header check");
         }
         plain_len = static_cast<size_t>(hdr24 & 0x7FFFu);
-        outer_suffix_len = static_cast<size_t>((hdr24 >> 15) & 0x1Fu);
-        if (plain_len < kCarrierMinPlaintextBytes || plain_len > kCarrierMaxPlaintextBytes) {
-            error = "invalid frame length";
-            return false;
+        outer_suffix_len = static_cast<size_t>((hdr24 >> 15) & 0x3Fu);
+        if (plain_len < kCarrierMinPlaintextBytes || plain_len > kCarrierMaxPlaintextBytes ||
+            outer_suffix_len > kCarrierMaxOuterSuffixBytes) {
+            return fail_rx_permanently(error, "invalid frame length");
         }
         raw_frame_len = plain_len + kFrameOverhead;
         wire_frame_len = raw_frame_len + outer_suffix_len;
@@ -1418,13 +1729,14 @@ bool CarrierSession::receive_record(InboundStream& io,
     rx_plain_scratch_.resize(plain_len);
     const std::span<const uint8_t, kCarrierHeaderBytes> ad(rx_raw_scratch_.data(),
                                                            kCarrierHeaderBytes);
-    if (!rx_.open(ad,
-                  std::span<const uint8_t>(rx_raw_scratch_.data() + kCarrierHeaderBytes,
-                                           plain_len + kCarrierTagBytes),
-                  rx_plain_scratch_)) {
-        OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
-        error = "carrier AEAD authentication failed";
-        return false;
+    const bool opened = rx_.open(
+        ad,
+        std::span<const uint8_t>(rx_raw_scratch_.data() + kCarrierHeaderBytes,
+                                 plain_len + kCarrierTagBytes),
+        rx_plain_scratch_);
+    OPENSSL_cleanse(rx_raw_scratch_.data(), rx_raw_scratch_.size());
+    if (!opened) {
+        return fail_rx_permanently(error, "carrier AEAD authentication failed");
     }
 
     last_rx_authenticated_ns_.store(steady_now_ns(), std::memory_order_relaxed);
@@ -1437,18 +1749,12 @@ bool CarrierSession::receive_record(InboundStream& io,
             break;
         }
         if (pos + 3 > plain_len) {
-            OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
-            rx_unpacked_queue_.clear();
-            error = "truncated logical sub-record header";
-            return false;
+            return fail_rx_permanently(error, "truncated logical sub-record header");
         }
         const size_t blen = read_be16(rx_plain_scratch_.data() + pos + 1);
         pos += 3;
         if (pos + blen > plain_len) {
-            OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
-            rx_unpacked_queue_.clear();
-            error = "truncated logical sub-record body";
-            return false;
+            return fail_rx_permanently(error, "truncated logical sub-record body");
         }
         DecodedLogicalRecord rec;
         rec.kind = k;
@@ -1459,8 +1765,7 @@ bool CarrierSession::receive_record(InboundStream& io,
     OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
 
     if (rx_unpacked_queue_.empty()) {
-        error = "batch frame contained zero logical records";
-        return false;
+        return fail_rx_permanently(error, "batch frame contained zero logical records");
     }
 
     DecodedLogicalRecord first = std::move(rx_unpacked_queue_.front());
@@ -1475,6 +1780,7 @@ bool CarrierSession::receive_record(InboundStream& io,
 namespace {
 
 bool seal_handshake_packet(const std::array<uint8_t, 32>& root_key,
+                           const std::array<uint8_t, 128>& link_alphabet,
                            CarrierCipher cipher,
                            bool low_entropy,
                            std::span<const uint8_t> kdf_info,
@@ -1489,8 +1795,8 @@ bool seal_handshake_packet(const std::array<uint8_t, 32>& root_key,
     uint8_t suffix_key[32]{};
     uint32_t hdr_mask24 = 0;
     LowEntropyTable hs_codec;
-    if (!derive_handshake_packet_keys(root_key, preamble, kdf_info, low_entropy, aead_key,
-                                      hdr_mask24, suffix_key, hs_codec)) {
+    if (!derive_handshake_packet_keys(root_key, link_alphabet, preamble, kdf_info, low_entropy,
+                                      aead_key, hdr_mask24, suffix_key, hs_codec)) {
         OPENSSL_cleanse(aead_key, sizeof(aead_key));
         OPENSSL_cleanse(suffix_key, sizeof(suffix_key));
         hs_codec.cleanse();
@@ -1515,6 +1821,7 @@ bool seal_handshake_packet(const std::array<uint8_t, 32>& root_key,
                            plain_in.size() + kCarrierTagBytes));
     OPENSSL_cleanse(aead_key, sizeof(aead_key));
     if (!ok) {
+        OPENSSL_cleanse(raw_body.data(), raw_body.size());
         OPENSSL_cleanse(suffix_key, sizeof(suffix_key));
         hs_codec.cleanse();
         error = "handshake AEAD seal failed";
@@ -1543,6 +1850,7 @@ bool seal_handshake_packet(const std::array<uint8_t, 32>& root_key,
                 wire_out.data() + kCarrierPreambleBytes + raw_body_len);
         }
     }
+    OPENSSL_cleanse(raw_body.data(), raw_body.size());
     OPENSSL_cleanse(suffix_key, sizeof(suffix_key));
     hs_codec.cleanse();
     return true;
@@ -1556,15 +1864,24 @@ enum class HsOpenResult : uint8_t {
 
 HsOpenResult read_and_open_handshake_packet(InboundStream& io,
                                             const std::array<uint8_t, 32>& root_key,
+                                            const std::array<uint8_t, 128>& link_alphabet,
                                             CarrierCipher cipher,
                                             bool low_entropy,
                                             std::span<const uint8_t> kdf_info,
                                             size_t min_plain_len,
                                             size_t max_plain_len,
+                                            const std::chrono::steady_clock::time_point* deadline,
                                             std::vector<uint8_t>& plain_out,
                                             std::string& error) {
+    auto read_bytes = [&](uint8_t* dst, size_t n) -> bool {
+        if (deadline != nullptr) {
+            return read_exact_until(io, dst, n, *deadline, error);
+        }
+        return read_exact_blocking(io, dst, n, error);
+    };
+
     uint8_t preamble[kCarrierPreambleBytes]{};
-    if (!read_exact_blocking(io, preamble, sizeof(preamble), error)) {
+    if (!read_bytes(preamble, sizeof(preamble))) {
         return HsOpenResult::IoError;
     }
     if (low_entropy && !is_valid_printable_preamble(preamble)) {
@@ -1576,8 +1893,8 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
     uint8_t suffix_key[32]{};
     uint32_t hdr_mask24 = 0;
     LowEntropyTable hs_codec;
-    if (!derive_handshake_packet_keys(root_key, preamble, kdf_info, low_entropy, aead_key,
-                                      hdr_mask24, suffix_key, hs_codec)) {
+    if (!derive_handshake_packet_keys(root_key, link_alphabet, preamble, kdf_info, low_entropy,
+                                      aead_key, hdr_mask24, suffix_key, hs_codec)) {
         OPENSSL_cleanse(aead_key, sizeof(aead_key));
         OPENSSL_cleanse(suffix_key, sizeof(suffix_key));
         hs_codec.cleanse();
@@ -1585,30 +1902,35 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
         return HsOpenResult::IoError;
     }
 
+    std::vector<uint8_t> raw_body;
     auto cleanup = [&]() noexcept {
         OPENSSL_cleanse(aead_key, sizeof(aead_key));
         OPENSSL_cleanse(suffix_key, sizeof(suffix_key));
+        if (!raw_body.empty()) {
+            OPENSSL_cleanse(raw_body.data(), raw_body.size());
+        }
         hs_codec.cleanse();
     };
 
     size_t plain_len = 0;
     size_t outer_suffix_len = 0;
-    std::vector<uint8_t> raw_body;
 
     if (low_entropy) {
         uint8_t first_wire[kLowEntropyWireGroupBytes]{};
-        if (!read_exact_blocking(io, first_wire, sizeof(first_wire), error)) {
+        if (!read_bytes(first_wire, sizeof(first_wire))) {
             cleanup();
             return HsOpenResult::IoError;
         }
         uint8_t first_raw[kLowEntropyRawGroupBytes]{};
         if (!hs_codec.decode_groups(0, 0, first_wire, 1, first_raw)) {
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             cleanup();
             error = "invalid low-entropy symbol in handshake header";
             return HsOpenResult::Reject;
         }
         const uint32_t hdr24 = read_be24(first_raw) ^ hdr_mask24;
         if (((hdr24 >> 22) & 0x03u) != kHsHdrCheckBits) {
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             cleanup();
             error = "invalid handshake header check";
             return HsOpenResult::Reject;
@@ -1618,19 +1940,21 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
         const size_t raw_body_len = kHsBodyOverhead + plain_len;
         if (plain_len < min_plain_len || plain_len > max_plain_len || outer_suffix_len > 112 ||
             (raw_body_len % kLowEntropyRawGroupBytes) != 0) {
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             cleanup();
             error = "invalid handshake length";
             return HsOpenResult::Reject;
         }
         const size_t groups = raw_body_len / kLowEntropyRawGroupBytes;
         std::vector<uint8_t> rem_wire((groups - 1) * kLowEntropyWireGroupBytes);
-        if (!rem_wire.empty() &&
-            !read_exact_blocking(io, rem_wire.data(), rem_wire.size(), error)) {
+        if (!rem_wire.empty() && !read_bytes(rem_wire.data(), rem_wire.size())) {
+            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             cleanup();
             return HsOpenResult::IoError;
         }
         raw_body.resize(raw_body_len);
         std::memcpy(raw_body.data(), first_raw, kLowEntropyRawGroupBytes);
+        OPENSSL_cleanse(first_raw, sizeof(first_raw));
         if (!rem_wire.empty() &&
             !hs_codec.decode_groups(0, 1, rem_wire.data(), groups - 1,
                                     raw_body.data() + kLowEntropyRawGroupBytes)) {
@@ -1640,7 +1964,7 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
         }
     } else {
         uint8_t hdr_raw[kCarrierHeaderBytes]{};
-        if (!read_exact_blocking(io, hdr_raw, sizeof(hdr_raw), error)) {
+        if (!read_bytes(hdr_raw, sizeof(hdr_raw))) {
             cleanup();
             return HsOpenResult::IoError;
         }
@@ -1659,8 +1983,7 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
         }
         raw_body.resize(kHsBodyOverhead + plain_len);
         std::memcpy(raw_body.data(), hdr_raw, kCarrierHeaderBytes);
-        if (!read_exact_blocking(io, raw_body.data() + kCarrierHeaderBytes,
-                                 plain_len + kCarrierTagBytes, error)) {
+        if (!read_bytes(raw_body.data() + kCarrierHeaderBytes, plain_len + kCarrierTagBytes)) {
             cleanup();
             return HsOpenResult::IoError;
         }
@@ -1684,10 +2007,10 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
         return HsOpenResult::Reject;
     }
 
-    // Drain and cryptographically verify the outer suffix against `suffix_key`!
+    // Drain and cryptographically verify the outer suffix against `suffix_key`.
     if (outer_suffix_len > 0) {
         uint8_t suffix_wire[128]{};
-        if (!read_exact_blocking(io, suffix_wire, outer_suffix_len, error)) {
+        if (!read_bytes(suffix_wire, outer_suffix_len)) {
             cleanup();
             OPENSSL_cleanse(plain_out.data(), plain_out.size());
             plain_out.clear();
@@ -1710,6 +2033,30 @@ HsOpenResult read_and_open_handshake_packet(InboundStream& io,
     return HsOpenResult::Ok;
 }
 
+// Unified M1 reader and probe drainer: both short (`< 160 B`) incomplete probes
+// and longer (`>= 160 B`) failed-AEAD / invalid-symbol probes close against the
+// exact same per-connection randomized deadline `drain_deadline`.
+bool read_m1_or_drain_probe(const CarrierLinkConfig& cfg,
+                            InboundStream& io,
+                            std::chrono::steady_clock::time_point drain_deadline,
+                            bool drain_enabled,
+                            std::vector<uint8_t>& m1_plain_out,
+                            std::string& error) {
+    static constexpr uint8_t kInfoM1[] = {'k', 'e', 'r', 'l', 'i', 'c', 'o',
+                                          '/', 'n', '2', '/', 'm', '1'};
+    const HsOpenResult m1_res = read_and_open_handshake_packet(
+        io, cfg.root_key, cfg.link_codec.enc, cfg.cipher, cfg.low_entropy, kInfoM1,
+        kM1FixedPlainBytes, kM1FixedPlainBytes + kMaxHandshakeInnerPadBytes, &drain_deadline,
+        m1_plain_out, error);
+    if (m1_res == HsOpenResult::Ok) {
+        return true;
+    }
+    if (m1_res == HsOpenResult::Reject) {
+        silent_drain_probe_until(io, drain_deadline, drain_enabled);
+    }
+    return false;
+}
+
 }  // namespace
 
 bool carrier_client_handshake(const CarrierLinkConfig& cfg,
@@ -1727,6 +2074,12 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
 
     uint8_t nonce_i[16]{};
     (void)RAND_bytes(nonce_i, sizeof(nonce_i));
+
+    auto scrub_init = [&]() noexcept {
+        OPENSSL_cleanse(e_i, sizeof(e_i));
+        OPENSSL_cleanse(E_i, sizeof(E_i));
+        OPENSSL_cleanse(nonce_i, sizeof(nonce_i));
+    };
 
     const uint8_t inner_pad_i =
         choose_aligned_handshake_inner_pad(kHsBodyOverhead + kM1FixedPlainBytes, cfg.low_entropy);
@@ -1746,16 +2099,16 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
                                           '/', 'n', '2', '/', 'm', '1'};
     std::vector<uint8_t> m1_wire;
     const bool m1_sealed =
-        seal_handshake_packet(cfg.root_key, cfg.cipher, cfg.low_entropy, kInfoM1, m1_plain,
-                              outer_suffix_i, m1_wire, error);
+        seal_handshake_packet(cfg.root_key, cfg.link_codec.enc, cfg.cipher, cfg.low_entropy,
+                              kInfoM1, m1_plain, outer_suffix_i, m1_wire, error);
     OPENSSL_cleanse(m1_plain.data(), m1_plain.size());
     if (!m1_sealed) {
-        OPENSSL_cleanse(e_i, sizeof(e_i));
+        scrub_init();
         return false;
     }
 
     if (!write_handshake_segmented(io, m1_wire, cfg.low_entropy, error)) {
-        OPENSSL_cleanse(e_i, sizeof(e_i));
+        scrub_init();
         return false;
     }
 
@@ -1764,10 +2117,12 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
 
     std::vector<uint8_t> m2_plain;
     const HsOpenResult m2_res = read_and_open_handshake_packet(
-        io, cfg.root_key, cfg.cipher, cfg.low_entropy, info_m2, kM2FixedPlainBytes,
-        kM2FixedPlainBytes + kMaxHandshakeInnerPadBytes, m2_plain, error);
+        io, cfg.root_key, cfg.link_codec.enc, cfg.cipher, cfg.low_entropy, info_m2,
+        kM2FixedPlainBytes, kM2FixedPlainBytes + kMaxHandshakeInnerPadBytes, /*deadline=*/nullptr,
+        m2_plain, error);
+    OPENSSL_cleanse(info_m2, sizeof(info_m2));
     if (m2_res != HsOpenResult::Ok) {
-        OPENSSL_cleanse(e_i, sizeof(e_i));
+        scrub_init();
         return false;
     }
 
@@ -1776,7 +2131,7 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
     const uint8_t* peer_confirm = m2_plain.data() + 48;
     const uint8_t inner_pad_r = m2_plain[64];
     if (kM2FixedPlainBytes + inner_pad_r != m2_plain.size()) {
-        OPENSSL_cleanse(e_i, sizeof(e_i));
+        scrub_init();
         OPENSSL_cleanse(m2_plain.data(), m2_plain.size());
         error = "M2 padding mismatch";
         return false;
@@ -1785,7 +2140,9 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
     uint8_t ee[32]{};
     const int dh_ok = X25519(ee, e_i, E_r);
     OPENSSL_cleanse(e_i, sizeof(e_i));
+    OPENSSL_cleanse(E_i, sizeof(E_i));
     if (dh_ok != 1) {
+        OPENSSL_cleanse(nonce_i, sizeof(nonce_i));
         OPENSSL_cleanse(ee, sizeof(ee));
         OPENSSL_cleanse(m2_plain.data(), m2_plain.size());
         error = "ephemeral X25519 rejected";
@@ -1795,10 +2152,12 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
     uint8_t expected_confirm[16]{};
     CarrierHandshakeOutput hs_out;
     hs_out.padding_max = cfg.padding_max;
-    const bool sess_ok = derive_session_directions(cfg.root_key, ee, nonce_i, nonce_r, cfg.cipher,
-                                                   cfg.low_entropy, /*is_initiator=*/true,
-                                                   expected_confirm, hs_out) &&
-                         CRYPTO_memcmp(peer_confirm, expected_confirm, 16) == 0;
+    const bool sess_ok =
+        derive_session_directions(cfg.root_key, cfg.link_codec.enc, ee, nonce_i, nonce_r,
+                                  cfg.cipher, cfg.low_entropy, /*is_initiator=*/true,
+                                  expected_confirm, hs_out) &&
+        CRYPTO_memcmp(peer_confirm, expected_confirm, 16) == 0;
+    OPENSSL_cleanse(nonce_i, sizeof(nonce_i));
     OPENSSL_cleanse(ee, sizeof(ee));
     OPENSSL_cleanse(expected_confirm, sizeof(expected_confirm));
     OPENSSL_cleanse(m2_plain.data(), m2_plain.size());
@@ -1820,41 +2179,41 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
         return false;
     }
 
+    const bool drain_enabled = (cfg.probe_tarpit_ms > 0);
+    const uint64_t window_ms =
+        drain_enabled
+            ? (uint64_t(cfg.probe_tarpit_ms) + uint64_t(fast_random_bounded(cfg.probe_tarpit_ms)))
+            : 5000ULL;
+    const auto drain_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(window_ms);
+
     auto fail_probe = [&](const char* why) -> bool {
         error = why;
-        silent_drain_probe(io, cfg.probe_tarpit_ms);
+        silent_drain_probe_until(io, drain_deadline, drain_enabled);
         return false;
     };
 
-    static constexpr uint8_t kInfoM1[] = {'k', 'e', 'r', 'l', 'i', 'c', 'o',
-                                          '/', 'n', '2', '/', 'm', '1'};
     std::vector<uint8_t> m1_plain;
-    const HsOpenResult m1_res = read_and_open_handshake_packet(
-        io, cfg.root_key, cfg.cipher, cfg.low_entropy, kInfoM1, kM1FixedPlainBytes,
-        kM1FixedPlainBytes + kMaxHandshakeInnerPadBytes, m1_plain, error);
-    if (m1_res == HsOpenResult::IoError) {
+    if (!read_m1_or_drain_probe(cfg, io, drain_deadline, drain_enabled, m1_plain, error)) {
         return false;
-    }
-    if (m1_res != HsOpenResult::Ok) {
-        return fail_probe(error.c_str());
     }
 
     std::array<uint8_t, 16> nonce_i{};
     std::memcpy(nonce_i.data(), m1_plain.data(), 16);
     uint8_t E_i[32]{};
     std::memcpy(E_i, m1_plain.data() + 16, 32);
-    const int64_t ts_sec = static_cast<int64_t>(read_be64(m1_plain.data() + 48));
+    const uint64_t ts_sec = read_be64(m1_plain.data() + 48);
     const uint8_t inner_pad_i = m1_plain[56];
     const size_t got_m1_plain_len = m1_plain.size();
     OPENSSL_cleanse(m1_plain.data(), m1_plain.size());
 
     if (kM1FixedPlainBytes + inner_pad_i != got_m1_plain_len) {
+        OPENSSL_cleanse(nonce_i.data(), nonce_i.size());
         OPENSSL_cleanse(E_i, sizeof(E_i));
         return fail_probe("M1 padding mismatch");
     }
-    if (cfg.replay_cache &&
-        !cfg.replay_cache->check_and_insert(nonce_i, ts_sec,
-                                            static_cast<int64_t>(std::time(nullptr)))) {
+    if (cfg.replay_cache && !cfg.replay_cache->check_and_insert(nonce_i, ts_sec)) {
+        OPENSSL_cleanse(nonce_i.data(), nonce_i.size());
         OPENSSL_cleanse(E_i, sizeof(E_i));
         return fail_probe("M1 timestamp or nonce replay rejected");
     }
@@ -1868,6 +2227,8 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
     OPENSSL_cleanse(e_r, sizeof(e_r));
     OPENSSL_cleanse(E_i, sizeof(E_i));
     if (dh_ok != 1) {
+        OPENSSL_cleanse(nonce_i.data(), nonce_i.size());
+        OPENSSL_cleanse(E_r, sizeof(E_r));
         OPENSSL_cleanse(ee, sizeof(ee));
         return fail_probe("ephemeral X25519 rejected");
     }
@@ -1878,11 +2239,15 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
     uint8_t confirm[16]{};
     CarrierHandshakeOutput hs_out;
     hs_out.padding_max = cfg.padding_max;
-    const bool sess_ok = derive_session_directions(cfg.root_key, ee, nonce_i.data(), nonce_r,
-                                                   cfg.cipher, cfg.low_entropy,
-                                                   /*is_initiator=*/false, confirm, hs_out);
+    const bool sess_ok =
+        derive_session_directions(cfg.root_key, cfg.link_codec.enc, ee, nonce_i.data(), nonce_r,
+                                  cfg.cipher, cfg.low_entropy, /*is_initiator=*/false, confirm,
+                                  hs_out);
     OPENSSL_cleanse(ee, sizeof(ee));
     if (!sess_ok) {
+        OPENSSL_cleanse(nonce_i.data(), nonce_i.size());
+        OPENSSL_cleanse(nonce_r, sizeof(nonce_r));
+        OPENSSL_cleanse(E_r, sizeof(E_r));
         OPENSSL_cleanse(confirm, sizeof(confirm));
         error = "session direction derivation failed";
         return false;
@@ -1897,6 +2262,8 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
     std::memcpy(m2_plain.data(), nonce_r, 16);
     std::memcpy(m2_plain.data() + 16, E_r, 32);
     std::memcpy(m2_plain.data() + 48, confirm, 16);
+    OPENSSL_cleanse(nonce_r, sizeof(nonce_r));
+    OPENSSL_cleanse(E_r, sizeof(E_r));
     OPENSSL_cleanse(confirm, sizeof(confirm));
     m2_plain[64] = inner_pad_r;
     if (inner_pad_r > 0) {
@@ -1905,11 +2272,13 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
 
     uint8_t info_m2[13 + 16] = {'k', 'e', 'r', 'l', 'i', 'c', 'o', '/', 'n', '2', '/', 'm', '2'};
     std::memcpy(info_m2 + 13, nonce_i.data(), 16);
+    OPENSSL_cleanse(nonce_i.data(), nonce_i.size());
 
     std::vector<uint8_t> m2_wire;
     const bool m2_sealed =
-        seal_handshake_packet(cfg.root_key, cfg.cipher, cfg.low_entropy, info_m2, m2_plain,
-                              outer_suffix_r, m2_wire, error);
+        seal_handshake_packet(cfg.root_key, cfg.link_codec.enc, cfg.cipher, cfg.low_entropy,
+                              info_m2, m2_plain, outer_suffix_r, m2_wire, error);
+    OPENSSL_cleanse(info_m2, sizeof(info_m2));
     OPENSSL_cleanse(m2_plain.data(), m2_plain.size());
     if (!m2_sealed) {
         return false;

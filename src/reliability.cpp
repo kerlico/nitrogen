@@ -553,15 +553,19 @@ void ReliabilitySender::start() {
 }
 
 void ReliabilitySender::stop() {
-    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+    }
     cv_.notify_all();
     if (timer_thread_.joinable() && !timer_thread_.is_current_thread()) {
         timer_thread_.join();
     }
 }
 
-void ReliabilitySender::reset_session() {
+void ReliabilitySender::reset_session(uint64_t epoch) {
     std::lock_guard<std::mutex> lock(mu_);
+    epoch_ = epoch;
     next_seq_ = 0;
     next_group_id_ = 1;
     block_open_ = false;
@@ -621,7 +625,9 @@ void ReliabilitySender::emit_parity_batch(const PendingParityBatch& batch) {
     }
 }
 
-bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet, uint32_t flow_hash) {
+bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet,
+                                    uint32_t flow_hash,
+                                    uint64_t expected_epoch) {
     if (stopped_.load(std::memory_order_acquire) || !emit_fn_) return false;
 
     const bool use_duplicate =
@@ -633,6 +639,11 @@ bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet, uint32_t
         uint64_t seq = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            if (stopped_.load(std::memory_order_relaxed) ||
+                (expected_epoch != 0 && expected_epoch != epoch_) ||
+                next_seq_ >= kMaxValidRelSeq) {
+                return false;
+            }
             seq = next_seq_++;
         }
 
@@ -676,6 +687,11 @@ bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet, uint32_t
 
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_.load(std::memory_order_relaxed) ||
+            (expected_epoch != 0 && expected_epoch != epoch_) ||
+            next_seq_ >= kMaxValidRelSeq) {
+            return false;
+        }
         seq = next_seq_++;
         if (!block_open_) {
             block_open_ = true;
@@ -826,15 +842,19 @@ void ReliabilityReceiver::start() {
 }
 
 void ReliabilityReceiver::stop() {
-    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+    }
     cv_.notify_all();
     if (timer_thread_.joinable() && !timer_thread_.is_current_thread()) {
         timer_thread_.join();
     }
 }
 
-void ReliabilityReceiver::reset_session(uint16_t negotiated_mtu) {
+void ReliabilityReceiver::reset_session(uint16_t negotiated_mtu, uint64_t epoch) {
     std::lock_guard<std::mutex> lock(mu_);
+    epoch_ = epoch;
     negotiated_mtu_ = (negotiated_mtu == 0) ? 1360 : negotiated_mtu;
     rx_base_seq_ = 0;
     buffered_count_ = 0;
@@ -867,6 +887,9 @@ void ReliabilityReceiver::mark_seen_locked(uint64_t seq) noexcept {
 }
 
 void ReliabilityReceiver::advance_base_seq_to_locked(uint64_t new_base, int64_t now) noexcept {
+    if (new_base > kMaxValidRelSeq) {
+        new_base = kMaxValidRelSeq;
+    }
     if (new_base <= rx_base_seq_) return;
 
     while (rx_base_seq_ < new_base) {
@@ -879,13 +902,13 @@ void ReliabilityReceiver::advance_base_seq_to_locked(uint64_t new_base, int64_t 
             delivered_packets_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // Clear trailing bitmap word as the 65,536-bit window slides past its 64-seq boundary.
+        // Clear the single retiring bit individually on every step so non-64-aligned
+        // `rx_base_seq_` advances never leave stale bits set or wipe active bits in the word.
         const uint64_t retiring = rx_base_seq_;
         ++rx_base_seq_;
-        if ((retiring & 63ULL) == 63ULL) {
-            const size_t word_idx = static_cast<size_t>((retiring >> 6) & (kDedupWords - 1));
-            seen_bitmap_[word_idx] = 0;
-        }
+        const size_t word_idx = static_cast<size_t>((retiring >> 6) & (kDedupWords - 1));
+        seen_bitmap_[word_idx] &= ~(1ULL << (retiring & 63ULL));
+
         if (new_base - rx_base_seq_ >= kDedupWindowBits && buffered_count_ == 0) {
             seen_bitmap_.fill(0);
             rx_base_seq_ = new_base;
@@ -923,6 +946,7 @@ void ReliabilityReceiver::drain_ready_locked(int64_t now, bool force_expired) {
         //    jitter-smoothing playout time (`arrival_ns + jitter_ns`) has elapsed.
         bool drained_any = false;
         for (;;) {
+            if (rx_base_seq_ >= kMaxValidRelSeq) break;
             ReorderSlot& head =
                 reorder_ring_[static_cast<size_t>(rx_base_seq_ & (kReorderRingSlots - 1))];
             if (!head.occupied || head.seq != rx_base_seq_) break;
@@ -972,6 +996,9 @@ bool ReliabilityReceiver::stage_verified_packet_locked(uint64_t seq,
                                                        std::span<const uint8_t> pkt,
                                                        int64_t now,
                                                        bool from_fec) {
+    if (seq >= kMaxValidRelSeq || seq > rx_base_seq_ + kMaxFutureSeqJump) {
+        return false;
+    }
     if (is_duplicate_or_old_locked(seq)) {
         if (!from_fec) {
             duplicates_dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -990,9 +1017,8 @@ bool ReliabilityReceiver::stage_verified_packet_locked(uint64_t seq,
 
         const uint64_t retiring = rx_base_seq_;
         ++rx_base_seq_;
-        if ((retiring & 63ULL) == 63ULL) {
-            seen_bitmap_[static_cast<size_t>((retiring >> 6) & (kDedupWords - 1))] = 0;
-        }
+        const size_t word_idx = static_cast<size_t>((retiring >> 6) & (kDedupWords - 1));
+        seen_bitmap_[word_idx] &= ~(1ULL << (retiring & 63ULL));
 
         // If out-of-order packets were already waiting right after `seq`, drain them now!
         if (buffered_count_ > 0) {
@@ -1108,6 +1134,11 @@ void ReliabilityReceiver::try_recover_fec_group_locked(RxFecGroup& grp,
                                     recovered)) {
         return;
     }
+    for (const auto& rec : recovered) {
+        if (rec.seq >= kMaxValidRelSeq || rec.seq > rx_base_seq_ + kMaxFutureSeqJump) {
+            return;
+        }
+    }
 
     grp.completed = true;
     // Free retained shard payloads as soon as reconstruction finishes.
@@ -1137,11 +1168,14 @@ void ReliabilityReceiver::flush_delivery_queue_outside_lock(std::unique_lock<std
     delivering_ = false;
 }
 
-bool ReliabilityReceiver::on_rel_data(std::span<const uint8_t> body, uint16_t negotiated_mtu) {
+bool ReliabilityReceiver::on_rel_data(std::span<const uint8_t> body,
+                                      uint16_t negotiated_mtu,
+                                      uint64_t expected_epoch) {
     if (stopped_.load(std::memory_order_acquire)) return false;
     if (body.size() < kRelHeaderBytes + 20) return false;
 
     const uint64_t seq = read_be64(body.data());
+    if (seq >= kMaxValidRelSeq) return false;
     const uint32_t fec_group = read_be32(body.data() + 8);
     const uint8_t shard_idx = body[12];
     const uint8_t max_k = body[13];
@@ -1157,14 +1191,24 @@ bool ReliabilityReceiver::on_rel_data(std::span<const uint8_t> body, uint16_t ne
             parity_m == 0 || parity_m > kMaxFecParityShards) {
             return false;
         }
+        if (seq + uint64_t(max_k - 1 - shard_idx) >= kMaxValidRelSeq) {
+            return false;
+        }
     }
 
     const int64_t now = now_ns();
     bool wake_timer = false;
     {
         std::unique_lock<std::mutex> lock(mu_);
+        if (stopped_.load(std::memory_order_relaxed) ||
+            (expected_epoch != 0 && expected_epoch != epoch_)) {
+            return false;
+        }
+        if (seq > rx_base_seq_ + kMaxFutureSeqJump) {
+            return false;
+        }
         negotiated_mtu_ = negotiated_mtu;
-        const size_t prev_buf = buffered_count_;
+        const int64_t prev_deadline = next_wakeup_deadline_locked();
 
         (void)stage_verified_packet_locked(seq, ip_pkt, now, /*from_fec=*/false);
 
@@ -1184,7 +1228,8 @@ bool ReliabilityReceiver::on_rel_data(std::span<const uint8_t> body, uint16_t ne
             }
         }
 
-        wake_timer = (prev_buf == 0 && buffered_count_ > 0);
+        const int64_t new_deadline = next_wakeup_deadline_locked();
+        wake_timer = (new_deadline > 0 && (prev_deadline == 0 || new_deadline < prev_deadline));
         flush_delivery_queue_outside_lock(lock);
     }
 
@@ -1194,10 +1239,13 @@ bool ReliabilityReceiver::on_rel_data(std::span<const uint8_t> body, uint16_t ne
     return true;
 }
 
-bool ReliabilityReceiver::on_rel_parity(std::span<const uint8_t> body, uint16_t negotiated_mtu) {
+bool ReliabilityReceiver::on_rel_parity(std::span<const uint8_t> body,
+                                        uint16_t negotiated_mtu,
+                                        uint64_t expected_epoch) {
     if (stopped_.load(std::memory_order_acquire)) return false;
     if (body.size() < kRelHeaderBytes + kRelVirtualPrefixBytes + 20) return false;
 
+    const uint64_t base_seq = read_be64(body.data());
     const uint32_t fec_group = read_be32(body.data() + 8);
     const uint8_t parity_idx = body[12];
     const uint8_t actual_k = body[13];
@@ -1209,7 +1257,9 @@ bool ReliabilityReceiver::on_rel_parity(std::span<const uint8_t> body, uint16_t 
             : std::max<uint8_t>(actual_k, 2);
     if (fec_group == 0 || actual_k == 0 || actual_k > kMaxFecDataShards ||
         parity_m == 0 || parity_m > kMaxFecParityShards || parity_idx >= parity_m ||
-        (hdr_max_k != 0 && (hdr_max_k < actual_k || hdr_max_k < 2 || hdr_max_k > kMaxFecDataShards))) {
+        (hdr_max_k != 0 &&
+         (hdr_max_k < actual_k || hdr_max_k < 2 || hdr_max_k > kMaxFecDataShards)) ||
+        base_seq >= kMaxValidRelSeq || base_seq + actual_k > kMaxValidRelSeq) {
         return false;
     }
 
@@ -1222,8 +1272,15 @@ bool ReliabilityReceiver::on_rel_parity(std::span<const uint8_t> body, uint16_t 
     bool wake_timer = false;
     {
         std::unique_lock<std::mutex> lock(mu_);
+        if (stopped_.load(std::memory_order_relaxed) ||
+            (expected_epoch != 0 && expected_epoch != epoch_)) {
+            return false;
+        }
+        if (base_seq > rx_base_seq_ + kMaxFutureSeqJump) {
+            return false;
+        }
         negotiated_mtu_ = negotiated_mtu;
-        const size_t prev_buf = buffered_count_;
+        const int64_t prev_deadline = next_wakeup_deadline_locked();
 
         RxFecGroup* grp = find_or_create_fec_group_locked(fec_group, effective_max_k, parity_m);
         if (grp == nullptr) {
@@ -1259,7 +1316,8 @@ bool ReliabilityReceiver::on_rel_parity(std::span<const uint8_t> body, uint16_t 
             try_recover_fec_group_locked(*grp, negotiated_mtu, now);
         }
 
-        wake_timer = (prev_buf == 0 && buffered_count_ > 0);
+        const int64_t new_deadline = next_wakeup_deadline_locked();
+        wake_timer = (new_deadline > 0 && (prev_deadline == 0 || new_deadline < prev_deadline));
         flush_delivery_queue_outside_lock(lock);
     }
 

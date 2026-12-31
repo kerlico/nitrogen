@@ -126,6 +126,8 @@ public:
         bool closed{false};
         size_t max_write_chunk{65536};
         size_t max_read_chunk{65536};
+        size_t write_calls{0};
+        bool fail_odd_writes_with_again{false};
     };
 
     class Endpoint final : public InboundStream {
@@ -148,9 +150,31 @@ public:
             return n;
         }
 
+        int64_t read_sniff(uint8_t* dst, size_t cap, int timeout_ms) override {
+            std::unique_lock<std::mutex> lock(rx_->mu);
+            const bool ready = rx_->cv.wait_for(
+                lock, std::chrono::milliseconds(timeout_ms),
+                [&] { return rx_->head < rx_->queue.size() || rx_->closed; });
+            if (!ready) return -1;
+            if (rx_->head >= rx_->queue.size()) return 0;
+            const size_t n =
+                std::min({cap, rx_->queue.size() - rx_->head, rx_->max_read_chunk});
+            std::memcpy(dst, rx_->queue.data() + rx_->head, n);
+            rx_->head += n;
+            if (rx_->head == rx_->queue.size()) {
+                rx_->queue.clear();
+                rx_->head = 0;
+            }
+            return static_cast<int64_t>(n);
+        }
+
         size_t write(const uint8_t* src, size_t len) override {
             std::lock_guard<std::mutex> lock(tx_->mu);
             if (tx_->closed) throw OpenError(OpenError::Kind::Transport);
+            ++tx_->write_calls;
+            if (tx_->fail_odd_writes_with_again && (tx_->write_calls & 1u) == 1u) {
+                throw OpenError(OpenError::Kind::Again);
+            }
             const size_t n = std::min(len, tx_->max_write_chunk);
             tx_->queue.insert(tx_->queue.end(), src, src + n);
             tx_->transcript.insert(tx_->transcript.end(), src, src + n);
@@ -260,6 +284,8 @@ void test_low_entropy_statistics_and_length_diversity() {
     std::set<size_t> m1_lengths;
     std::set<size_t> m2_lengths;
     std::set<size_t> bulk_frame_lengths;
+    std::set<size_t> hs_first_chunk_mod8;
+    std::set<size_t> bulk_mod17_residues;
     std::array<size_t, 8> mod8_counts{};
     std::vector<uint8_t> all_wire_bytes;
     all_wire_bytes.reserve(1400000);
@@ -283,11 +309,11 @@ void test_low_entropy_statistics_and_length_diversity() {
         ++mod8_counts[m1.size() & 7u];
         ++mod8_counts[m2.size() & 7u];
 
-        // Handshake write segmentation: M1 and M2 must be split into 2 or 3 non-8-aligned TCP writes!
+        // Handshake write segmentation: M1 and M2 split into 2 or 3 writes across unbiased mod-8 spans!
         assert(pipe.a_to_b->write_chunks.size() >= 2 && pipe.a_to_b->write_chunks.size() <= 3);
-        assert((pipe.a_to_b->write_chunks[0] & 7u) != 0);
         assert(pipe.b_to_a->write_chunks.size() >= 2 && pipe.b_to_a->write_chunks.size() <= 3);
-        assert((pipe.b_to_a->write_chunks[0] & 7u) != 0);
+        hs_first_chunk_mod8.insert(pipe.a_to_b->write_chunks[0] & 7u);
+        hs_first_chunk_mod8.insert(pipe.b_to_a->write_chunks[0] & 7u);
 
         // Leading 12 bytes are printable non-space ASCII `[0x21..0x7E]`, never TLS/HTTP/SSH/IKETCP,
         // and each handshake carries >= 36 contiguous printable ASCII bytes!
@@ -340,6 +366,7 @@ void test_low_entropy_statistics_and_length_diversity() {
                 assert(sa.send_batch(*pipe.end_a, views, &wb, ea) == CarrierWriteStatus::Ok);
                 assert(wb > 15000);
                 bulk_frame_lengths.insert(wb);
+                bulk_mod17_residues.insert(wb % kLowEntropyWireGroupBytes);
                 ++mod8_counts[wb & 7u];
                 for (int p = 0; p < 10; ++p) {
                     uint8_t rk = 0;
@@ -360,6 +387,8 @@ void test_low_entropy_statistics_and_length_diversity() {
     assert(m1_lengths.size() >= 12);
     assert(m2_lengths.size() >= 12);
     assert(bulk_frame_lengths.size() >= 10);
+    assert(hs_first_chunk_mod8.size() >= 6);
+    assert(bulk_mod17_residues.size() >= 12);
     for (size_t r = 0; r < 8; ++r) {
         assert(mod8_counts[r] >= 8);
     }
@@ -831,6 +860,360 @@ void test_idle_heartbeat_suppression_and_allow_from_acl() {
     }
 }
 
+// 6. Replay-cache monotonicity / UINT64_MAX / 3-bucket retention, PSK-keyed LowEntropyTable
+//    alphabet distinctness & NEON==scalar bit-exactness, unified M1 probe drain timeout,
+//    partial-write (`Again`) non-duplication, sticky `rx_failed_`, dual-stack `::ffff:` CIDR
+//    matching, and 256 KiB BGP RX ring saturation across `slot = 0` re-attach.
+void test_replay_cache_psk_alphabet_and_carrier_hardening() {
+    // 6a. CarrierReplayCache: UINT64_MAX rejection, backward NTP clock step across bucket
+    //     boundaries, and 3-bucket full 600s (`|now - ts| <= 300s`) anti-replay retention.
+    {
+        CarrierReplayCache cache;
+        std::array<uint8_t, 16> n1{}, n2{}, n3{}, n4{};
+        (void)RAND_bytes(n1.data(), n1.size());
+        (void)RAND_bytes(n2.data(), n2.size());
+        (void)RAND_bytes(n3.data(), n3.size());
+        (void)RAND_bytes(n4.data(), n4.size());
+
+        // Reject signed-overflow / out-of-range wire timestamps cleanly without UB.
+        // Note `1'700'000'400` is an exact multiple of 300 (`5,666,668 * 300`).
+        constexpr int64_t kBoundary = 1'700'000'400;
+        assert(!cache.check_and_insert(n1, UINT64_MAX, kBoundary));
+        assert(!cache.check_and_insert(
+            n1, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL, kBoundary));
+        assert(!cache.check_and_insert(
+            n1, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()), kBoundary));
+
+        // Insert n1 just past a 300s bucket boundary (`now = kBoundary + 301`, bucket B+1),
+        // then simulate a backward NTP step / out-of-order thread arrival (`now = kBoundary + 299`,
+        // bucket B, and `now = kBoundary - 200`). Monotonic clamping inside `mu_` must preserve
+        // all buckets and reject replays of n1!
+        assert(cache.check_and_insert(n1, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 300),
+                                      /*now_sec=*/kBoundary + 301));
+        assert(!cache.check_and_insert(n1, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 300),
+                                       /*now_sec=*/kBoundary + 299));
+        assert(!cache.check_and_insert(n1, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 300),
+                                       /*now_sec=*/kBoundary - 200));
+
+        // Full 600s (`±300s`) span across two bucket rotations:
+        // Insert n2 at `now = kBoundary + 599` (bucket B+1) with future-skewed valid
+        // `ts = kBoundary + 899` (`|now - ts| = 300`).
+        assert(cache.check_and_insert(n2, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 899),
+                                      /*now_sec=*/kBoundary + 599));
+        // Rotate to bucket B+2 (`now = kBoundary + 600`) and bucket B+3 (`now = kBoundary + 1199`,
+        // where `|1199 - 899| = 300` is still valid!): 3-bucket retention must reject replay of n2!
+        assert(cache.check_and_insert(n3, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 600),
+                                      /*now_sec=*/kBoundary + 600));
+        assert(!cache.check_and_insert(n2, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 899),
+                                       /*now_sec=*/kBoundary + 1199));
+        // Once `now = kBoundary + 1200` (`|1200 - 899| = 301 > 300`), timestamp window rejects it.
+        assert(!cache.check_and_insert(n4, /*ts_sec=*/static_cast<uint64_t>(kBoundary + 899),
+                                       /*now_sec=*/kBoundary + 1200));
+    }
+
+    // 6b. PSK-keyed LowEntropyTable: distinct PSKs produce distinct unordered 128-byte alphabets,
+    //     and ARM NEON (`encode_groups`/`decode_groups`) matches scalar SWAR bit-for-bit.
+    {
+        std::array<uint8_t, 32> psk_a{}, psk_b{};
+        (void)RAND_bytes(psk_a.data(), psk_a.size());
+        do {
+            (void)RAND_bytes(psk_b.data(), psk_b.size());
+        } while (psk_a == psk_b);
+
+        const LowEntropyTable ta1 = LowEntropyTable::from_psk(psk_a);
+        const LowEntropyTable ta2 = LowEntropyTable::from_psk(psk_a);
+        const LowEntropyTable tb = LowEntropyTable::from_psk(psk_b);
+        const LowEntropyTable& tdef = LowEntropyTable::instance();
+
+        assert(ta1.enc == ta2.enc);
+        assert(ta1.dec_tagged == ta2.dec_tagged);
+        assert(ta1.raw_pos == ta2.raw_pos);
+
+        const std::set<uint8_t> set_a(ta1.enc.begin(), ta1.enc.end());
+        const std::set<uint8_t> set_b(tb.enc.begin(), tb.enc.end());
+        const std::set<uint8_t> set_def(tdef.enc.begin(), tdef.enc.end());
+        assert(set_a.size() == 128);
+        assert(set_b.size() == 128);
+        assert(set_def.size() == 128);
+        assert(set_a != set_b);  // Distinct unordered 128-byte subsets, not merely permuted!
+
+        for (const LowEntropyTable* tbl : {&ta1, &tb, &tdef}) {
+            for (uint64_t fseq : {uint64_t(0), uint64_t(19), uint64_t(987654321ULL)}) {
+                for (size_t groups : {size_t(1), size_t(5), size_t(37), size_t(128)}) {
+                    std::vector<uint8_t> raw(groups * kLowEntropyRawGroupBytes);
+                    (void)RAND_bytes(raw.data(), raw.size());
+                    std::vector<uint8_t> wire_fast(groups * kLowEntropyWireGroupBytes);
+                    std::vector<uint8_t> wire_scalar(groups * kLowEntropyWireGroupBytes);
+                    tbl->encode_groups(fseq, 3, raw.data(), groups, wire_fast.data());
+                    tbl->encode_groups_scalar(fseq, 3, raw.data(), groups, wire_scalar.data());
+                    assert(wire_fast == wire_scalar);
+
+                    std::vector<uint8_t> dec_fast(raw.size());
+                    std::vector<uint8_t> dec_scalar(raw.size());
+                    assert(tbl->decode_groups(fseq, 3, wire_fast.data(), groups, dec_fast.data()));
+                    assert(tbl->decode_groups_scalar(fseq, 3, wire_fast.data(), groups,
+                                                     dec_scalar.data()));
+                    assert(dec_fast == raw);
+                    assert(dec_scalar == raw);
+                }
+            }
+        }
+    }
+
+    // 6c. Unified M1 probe drain timeout (`< 160 B` short open probe vs `>= 160 B` failed-AEAD
+    //     open probe), partial-write `Again` non-duplication, and sticky `rx_failed_`.
+    {
+        std::array<uint8_t, 32> psk{};
+        (void)RAND_bytes(psk.data(), psk.size());
+        TempSecretFile fpsk(encode_base64_32(psk) + "\n");
+
+        CarrierLinkConfig cfg_a, cfg_b;
+        std::string err;
+        const nlohmann::json jcfg = {
+            {"linkId", "445566778899aabbccddeeff00112233"},
+            {"pskFile", fpsk.path},
+            {"cipher", "aes-256-gcm"},
+        };
+        assert(parse_and_validate_carrier_settings("a", false, jcfg, cfg_a, err, true));
+        assert(parse_and_validate_carrier_settings("b", false, jcfg, cfg_b, err, true));
+        cfg_b.probe_tarpit_ms = 60;  // Unified randomized window in [60 ms, 120 ms]
+
+        // Short 20 B probe (socket kept open, no EOF): must drain and close within unified window.
+        {
+            RecordingPipe pipe;
+            const std::string short_probe = "ABCDEFGHIJ1234567890";
+            (void)pipe.end_a->write(reinterpret_cast<const uint8_t*>(short_probe.data()),
+                                    short_probe.size());
+            const auto t0 = std::chrono::steady_clock::now();
+            CarrierSession sb;
+            std::string eb;
+            assert(!carrier_server_handshake(cfg_b, *pipe.end_b, sb, eb));
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            assert(ms >= 45 && ms < 400);
+            assert(pipe.b_to_a->transcript.empty());
+        }
+
+        // Long 220 B failed-AEAD probe (socket kept open, no EOF): closes in the exact same window.
+        {
+            RecordingPipe pipe;
+            std::vector<uint8_t> long_probe(220, 'Z');
+            (void)pipe.end_a->write(long_probe.data(), long_probe.size());
+            const auto t0 = std::chrono::steady_clock::now();
+            CarrierSession sb;
+            std::string eb;
+            assert(!carrier_server_handshake(cfg_b, *pipe.end_b, sb, eb));
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            assert(ms >= 45 && ms < 400);
+            assert(pipe.b_to_a->transcript.empty());
+        }
+
+        // Partial-write `Again` (including `Again` on byte 0) + sticky `rx_failed_`.
+        {
+            RecordingPipe pipe;
+            CarrierSession sa, sb;
+            std::string ea, eb;
+            bool ok_b = false;
+            std::thread tb([&] { ok_b = carrier_server_handshake(cfg_b, *pipe.end_b, sb, eb); });
+            assert(carrier_client_handshake(cfg_a, *pipe.end_a, sa, ea));
+            tb.join();
+            assert(ok_b);
+
+            pipe.a_to_b->write_calls = 0;
+            pipe.a_to_b->max_write_chunk = 19;
+            pipe.a_to_b->fail_odd_writes_with_again = true;
+
+            // Pattern 1: explicit `consumed` + `flush_pending_tx` (used by control & slot TX).
+            std::vector<uint8_t> ctrl_ping(8, 0x33);
+            bool consumed = false;
+            size_t wb = 0;
+            CarrierWriteStatus st =
+                sa.send_record(*pipe.end_a, kRecordPing, ctrl_ping, &wb, ea, &consumed);
+            assert(st == CarrierWriteStatus::Again && consumed && wb == 0);
+            while (st == CarrierWriteStatus::Again) {
+                size_t chunk_wb = 0;
+                st = sa.flush_pending_tx(*pipe.end_a, ea, &chunk_wb);
+                wb += chunk_wb;
+            }
+            assert(st == CarrierWriteStatus::Ok && wb > 0);
+
+            // Pattern 2: caller retrying `send_record` directly without `consumed_out` must also
+            // complete the pending frame without sealing a duplicate!
+            std::vector<uint8_t> ctrl_pong(8, 0x44);
+            while ((st = sa.send_record(*pipe.end_a, kRecordPong, ctrl_pong, nullptr, ea)) ==
+                   CarrierWriteStatus::Again) {
+            }
+            assert(st == CarrierWriteStatus::Ok);
+
+            pipe.a_to_b->fail_odd_writes_with_again = false;
+            pipe.a_to_b->max_write_chunk = 65536;
+
+            uint8_t rk = 0;
+            std::vector<uint8_t> rb;
+            assert(sb.receive_record(*pipe.end_b, rk, rb, nullptr, eb));
+            assert(rk == kRecordPing && rb == ctrl_ping);
+            assert(sb.receive_record(*pipe.end_b, rk, rb, nullptr, eb));
+            assert(rk == kRecordPong && rb == ctrl_pong);
+
+            // Send two more frames, corrupt a ciphertext byte of the first in-flight frame,
+            // and verify `sb.rx_failed()` latches permanently (refusing the trailing valid frame).
+            std::vector<uint8_t> f1, f2;
+            const std::vector<uint8_t> p1(64, 0x11);
+            const std::vector<uint8_t> p2(64, 0x22);
+            const LogicalRecordView v1{kRecordIpv4, p1};
+            const LogicalRecordView v2{kRecordIpv4, p2};
+            assert(sa.seal_batch(std::span<const LogicalRecordView>(&v1, 1), f1, ea));
+            assert(sa.seal_batch(std::span<const LogicalRecordView>(&v2, 1), f2, ea));
+            f1[10] ^= 0xFFu;
+            (void)pipe.end_a->write(f1.data(), f1.size());
+            (void)pipe.end_a->write(f2.data(), f2.size());
+
+            assert(!sb.rx_failed());
+            assert(!sb.receive_record(*pipe.end_b, rk, rb, nullptr, eb));
+
+            // Returning 0 from `InboundStream::write` (aborted/closed landing stream) must fail
+            // closed immediately rather than spinning in `flush_pending_tx` or handshake writes.
+            struct ZeroWriteStream final : InboundStream {
+                size_t read(uint8_t*, size_t) override { return 0; }
+                size_t write(const uint8_t*, size_t) override { return 0; }
+            } zero_io;
+            std::string ez;
+            assert(sa.send_record(zero_io, kRecordPing, ctrl_ping, nullptr, ez) ==
+                   CarrierWriteStatus::Error);
+            CarrierSession hs_zero;
+            assert(!carrier_client_handshake(cfg_a, zero_io, hs_zero, ez));
+            assert(sb.rx_failed());
+            assert(!sb.receive_record(*pipe.end_b, rk, rb, nullptr, eb));
+        }
+    }
+
+    // 6d. Dual-stack `::ffff:a.b.c.d` and `::/0` CIDR parsing & matching against normalized IPv4.
+    {
+        AllowCidrRule r_mapped_sub{}, r_mapped_host{}, r_v6_any{}, r_v6_doc{}, r_v6_lo{}, r_v4_any{};
+        assert(parse_allow_from_cidr("::ffff:127.0.0.0/104", r_mapped_sub));
+        assert(parse_allow_from_cidr("::ffff:127.0.0.1", r_mapped_host));
+        assert(parse_allow_from_cidr("::/0", r_v6_any));
+        assert(parse_allow_from_cidr("2001:db8::/32", r_v6_doc));
+        assert(parse_allow_from_cidr("::1/128", r_v6_lo));
+        assert(parse_allow_from_cidr("0.0.0.0/0", r_v4_any));
+
+        const uint8_t lo4[4] = {127, 0, 0, 1};
+        const uint8_t other4[4] = {192, 0, 2, 5};
+        uint8_t lo6[16]{};
+        lo6[15] = 1;
+
+        assert(r_mapped_sub.matches(4, lo4));
+        assert(!r_mapped_sub.matches(4, other4));
+        assert(r_mapped_host.matches(4, lo4));
+        assert(!r_mapped_host.matches(4, other4));
+        assert(r_v6_any.matches(4, lo4));
+        assert(r_v6_any.matches(6, lo6));
+        assert(!r_v6_doc.matches(4, lo4));
+        assert(!r_v6_lo.matches(4, lo4));
+        assert(!r_v4_any.matches(6, lo6));
+    }
+
+    // 6e. BGP 256 KiB RX ring full across `slot = 0` re-attach (`rekeySeconds: 1`):
+    //     sender must stay backpressured across `ATTACH` / `ATTACH_OK` without overflowing
+    //     `bgp_rx_ring_`, then resume cleanly once receiver drains `try_read`.
+    {
+        std::array<uint8_t, 32> psk{};
+        (void)RAND_bytes(psk.data(), psk.size());
+        TempSecretFile fpsk(encode_base64_32(psk) + "\n");
+
+        const uint16_t port = pick_free_tcp_port();
+        const auto& mod = modules::nitrogen();
+        Stats stats_a, stats_b;
+        std::string err;
+
+        LinkSpec listen_spec;
+        listen_spec.name = "bgp-window-hub";
+        listen_spec.protocol = "nitrogen";
+        listen_spec.mode = LinkMode::Listen;
+        listen_spec.listen = "127.0.0.1";
+        listen_spec.port = port;
+        listen_spec.streams = 1;
+        listen_spec.streams_explicit = true;
+        listen_spec.allow_from = {"::ffff:127.0.0.0/104"};
+        listen_spec.settings = {
+            {"linkId", "dddddddddddddddddddddddddddddddd"},
+            {"pskFile", fpsk.path},
+            {"rekeySeconds", 1},
+        };
+
+        LinkSpec dial_spec = listen_spec;
+        dial_spec.name = "bgp-window-spoke";
+        dial_spec.mode = LinkMode::Dial;
+        dial_spec.listen.clear();
+        dial_spec.allow_from.clear();
+        dial_spec.address = "127.0.0.1";
+
+        auto hub = mod.make_link(listen_spec, stats_b, err);
+        assert(hub != nullptr);
+        auto spoke = mod.make_link(dial_spec, stats_a, err);
+        assert(spoke != nullptr);
+
+        assert(wait_until([&] {
+            return spoke->metrics().state == LinkHealthState::Ready &&
+                   hub->metrics().state == LinkHealthState::Ready;
+        }));
+
+        // Fill the entire 256 KiB receiver ring without calling `hub->bgp_channel().try_read`!
+        std::vector<uint8_t> total_tx(320 * 1024);
+        for (size_t i = 0; i < total_tx.size(); ++i) {
+            total_tx[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+        }
+
+        size_t written = 0;
+        assert(wait_until([&] {
+            if (written < total_tx.size()) {
+                written += spoke->bgp_channel().try_write(
+                    std::span<const uint8_t>(total_tx.data() + written, total_tx.size() - written));
+            }
+            return written == kBgpRxQueueCapacity;
+        }));
+        // Receiver RX ring is 100% full (`256 KiB` unread): sender must be backpressured at 256 KiB.
+        assert(spoke->bgp_channel().try_write(
+                   std::span<const uint8_t>(total_tx.data() + written, 1024)) == 0);
+
+        // Wait for at least 2 slot rebinds (`slot = 0` and `slot = 1`) while RX ring remains full!
+        assert(wait_until([&] {
+            return spoke->metrics().slot_rebinds >= 2 && hub->metrics().slot_rebinds >= 2;
+        }, 4000));
+        // Still backpressured across `slot = 0` re-attach, and session never tore down!
+        assert(spoke->bgp_channel().try_write(
+                   std::span<const uint8_t>(total_tx.data() + written, 1024)) == 0);
+        assert(spoke->bgp_channel().session_epoch() == 1);
+        assert(hub->bgp_channel().session_epoch() == 1);
+
+        // Now drain `hub` and finish streaming all 320 KiB cleanly!
+        std::vector<uint8_t> total_rx;
+        total_rx.reserve(total_tx.size());
+        uint8_t drain[16384];
+        while (written < total_tx.size() || total_rx.size() < total_tx.size()) {
+            while (size_t n = hub->bgp_channel().try_read(drain)) {
+                total_rx.insert(total_rx.end(), drain, drain + n);
+            }
+            if (written < total_tx.size()) {
+                written += spoke->bgp_channel().try_write(
+                    std::span<const uint8_t>(total_tx.data() + written, total_tx.size() - written));
+            }
+            if (total_rx.size() < total_tx.size()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        assert(total_rx == total_tx);
+        assert(spoke->bgp_channel().session_epoch() == 1);
+        assert(hub->bgp_channel().session_epoch() == 1);
+
+        spoke->stop();
+        hub->stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -840,6 +1223,7 @@ int main() {
     test_config_validation_and_secret_hygiene();
     test_multistream_session_bgp_and_hitless_rekey();
     test_idle_heartbeat_suppression_and_allow_from_acl();
+    test_replay_cache_psk_alphabet_and_carrier_hardening();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     assert(count_open_fds() <= baseline_fds);
     return 0;

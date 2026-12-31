@@ -847,23 +847,150 @@ void test_multi_landing_striping_and_hitless_slot0_failover() {
     assert(fds_after <= fds_before);
 }
 
+// ----------------------------------------------------------------- Test 6 ---
+
+void test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh() {
+    auto wrap_rel_data = [](uint64_t seq, const std::vector<uint8_t>& pkt) {
+        std::vector<uint8_t> body(kRelHeaderBytes + pkt.size(), 0);
+        for (size_t b = 0; b < 8; ++b) {
+            body[b] = static_cast<uint8_t>((seq >> (8 * (7 - b))) & 0xFFu);
+        }
+        std::memcpy(body.data() + kRelHeaderBytes, pkt.data(), pkt.size());
+        return body;
+    };
+
+    // 6a. Non-64-aligned `rx_base_seq_` wrap at `+65500..65535` (no false duplicate drop!)
+    //     + `UINT64_MAX` / huge-`seq` rejection without spin-hang.
+    {
+        LinkReliabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = LinkReliabilityMode::Fec;
+        cfg.window_ms = 5;
+        cfg.jitter_buffer_ms = 0;
+
+        std::mutex mu;
+        std::vector<uint32_t> delivered;
+        ReliabilityReceiver rx(cfg, [&](std::span<const uint8_t> pkt) {
+            std::vector<uint8_t> copy(pkt.begin(), pkt.end());
+            std::lock_guard<std::mutex> lock(mu);
+            delivered.push_back(extract_seq_tag(copy));
+        });
+        rx.start();
+        rx.reset_session(1360);
+
+        // Advance `rx_base_seq_` to 19 (non-multiple of 64, leaving word 0 bits 0..18 retired!).
+        for (uint64_t s = 0; s < 19; ++s) {
+            assert(rx.on_rel_data(wrap_rel_data(s, make_ipv4_packet(static_cast<uint32_t>(s), 48)),
+                                  1360));
+        }
+        assert(rx.stats().delivered_packets == 19);
+        assert(rx.stats().duplicates_dropped == 0);
+
+        // Reject `UINT64_MAX`, `2^62`, and `rx_base_seq_ + kMaxFutureSeqJump + 1` on both
+        // `on_rel_data` and `on_rel_parity` immediately with zero spin-loop hang!
+        const auto t_dos_start = std::chrono::steady_clock::now();
+        for (uint64_t bad_seq : std::initializer_list<uint64_t>{
+                 UINT64_MAX, UINT64_MAX - uint64_t(1), kMaxValidRelSeq,
+                 uint64_t(19) + kMaxFutureSeqJump + uint64_t(1), uint64_t(19 + 1'000'000)}) {
+            assert(!rx.on_rel_data(wrap_rel_data(bad_seq, make_ipv4_packet(99999, 48)), 1360));
+
+            std::vector<uint8_t> bad_parity(kRelHeaderBytes + kRelVirtualPrefixBytes + 48, 0);
+            for (size_t b = 0; b < 8; ++b) {
+                bad_parity[b] = static_cast<uint8_t>((bad_seq >> (8 * (7 - b))) & 0xFFu);
+            }
+            bad_parity[11] = 1;  // group_id = 1
+            bad_parity[12] = 0;  // parity_idx = 0
+            bad_parity[13] = 2;  // actual_k = 2
+            bad_parity[14] = 1;  // parity_m = 1
+            bad_parity[15] = 4;  // max_k = 4
+            assert(!rx.on_rel_parity(bad_parity, 1360));
+        }
+        const auto dos_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t_dos_start)
+                                .count();
+        assert(dos_ms < 50);
+
+        // Now jump across `+65500..65535` from `rx_base_seq_ = 19` (`seq = 65519..65554`),
+        // wrapping directly across word 0 bits `0..18` (`seq = 65536..65554`)!
+        for (uint64_t delta = 65500; delta <= 65535; ++delta) {
+            const uint64_t s = 19ULL + delta;
+            assert(rx.on_rel_data(wrap_rel_data(s, make_ipv4_packet(static_cast<uint32_t>(s), 48)),
+                                  1360));
+        }
+        assert(wait_until([&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            return delivered.size() == 19 + 36;
+        }, 200));
+        assert(rx.stats().duplicates_dropped == 0);
+
+        // Re-injecting `65536` and `65554` now must be detected as genuine duplicates!
+        assert(rx.on_rel_data(wrap_rel_data(65536, make_ipv4_packet(65536, 48)), 1360));
+        assert(rx.on_rel_data(wrap_rel_data(65554, make_ipv4_packet(65554, 48)), 1360));
+        assert(rx.stats().duplicates_dropped == 2);
+        rx.stop();
+    }
+
+    // 6b. `jitterBufferMs` wakeup deadline refresh when `prev_buf > 0`:
+    //     `seq = 1` arrives first (arming 50ms gap timer), then `seq = 0` arrives 1ms later
+    //     (`prev_buf == 1 > 0`), refreshing wakeup deadline down to 2ms jitter playout.
+    {
+        LinkReliabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = LinkReliabilityMode::Fec;
+        cfg.window_ms = 50;
+        cfg.jitter_buffer_ms = 2;
+
+        std::mutex mu;
+        std::vector<uint32_t> got;
+        ReliabilityReceiver rx(cfg, [&](std::span<const uint8_t> pkt) {
+            std::vector<uint8_t> copy(pkt.begin(), pkt.end());
+            std::lock_guard<std::mutex> lock(mu);
+            got.push_back(extract_seq_tag(copy));
+        });
+        rx.start();
+        rx.reset_session(1360);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        assert(rx.on_rel_data(wrap_rel_data(1, make_ipv4_packet(101, 48)), 1360));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(rx.on_rel_data(wrap_rel_data(0, make_ipv4_packet(100, 48)), 1360));
+
+        assert(wait_until([&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            return got.size() == 2;
+        }, 35));
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        assert(elapsed_ms < 35);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            assert((got == std::vector<uint32_t>{100, 101}));
+        }
+        rx.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
-    std::printf("[1/5] GF(2^8) split-nibble SIMD & Cauchy RS variable-length 4-erasure algebra...\n");
+    std::printf("[1/6] GF(2^8) split-nibble SIMD & Cauchy RS variable-length 4-erasure algebra...\n");
     test_gf256_simd_and_cauchy_erasure_algebra();
 
-    std::printf("[2/5] Dual-slot 450ms TCP freeze -> hitless <5ms Cauchy FEC recovery (0%% loss)...\n");
+    std::printf("[2/6] Dual-slot 450ms TCP freeze -> hitless <5ms Cauchy FEC recovery (0%% loss)...\n");
     test_dual_slot_400ms_freeze_hitless_5ms_recovery();
 
-    std::printf("[3/5] Bounded 5ms playout hold ceiling & jitterBufferMs smoothing...\n");
+    std::printf("[3/6] Bounded 5ms playout hold ceiling & jitterBufferMs smoothing...\n");
     test_bounded_5ms_gap_expiry_and_jitter_buffer();
 
-    std::printf("[4/5] Adaptive 1+1 PRP + Cauchy FEC over PSK & nested raw mode...\n");
+    std::printf("[4/6] Adaptive 1+1 PRP + Cauchy FEC over PSK & nested raw mode...\n");
     test_adaptive_mode_psk_and_raw_nested();
 
-    std::printf("[5/5] Multi-landing striping, queue rescue & hitless slot-0 cross-landing failover...\n");
+    std::printf("[5/6] Multi-landing striping, queue rescue & hitless slot-0 cross-landing failover...\n");
     test_multi_landing_striping_and_hitless_slot0_failover();
+
+    std::printf("[6/6] Dedup bitmap non-64 wrap, UINT64_MAX/huge-seq DoS guard & jitter refresh...\n");
+    test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh();
 
     std::printf("ALL NITROGEN 5MS HITLESS RELIABILITY TESTS PASSED.\n");
     return 0;
