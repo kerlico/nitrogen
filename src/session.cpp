@@ -1,14 +1,15 @@
 #include "session.hpp"
+#include "slot_stream.hpp"
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/core/listener.hpp"
-#include "kerlico/core/socket_tune.hpp"
+#include "flow.hpp"
+#include "tcp_stream.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -17,11 +18,9 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
-#include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -35,13 +34,6 @@ constexpr int64_t kMsToNs = 1'000'000LL;
 constexpr int64_t kSecToNs = 1'000'000'000LL;
 constexpr int64_t kHandshakeDeadlineNs = 10LL * kSecToNs;
 constexpr int64_t kOpeningDeadlineNs = 10LL * kSecToNs;
-constexpr size_t kMaxSlotIpQueuePackets = 1024;
-constexpr size_t kMaxSlotIpQueueBytes = 2 * 1024 * 1024;
-constexpr size_t kMaxControlQueueFrames = 512;
-constexpr size_t kReservedBgpAckControlFrames = 64;
-constexpr size_t kMaxTxCoalesceRecords = 32;
-constexpr int64_t kSlotWriteCongestedNs = 2LL * kMsToNs;
-constexpr size_t kSlotQueueCongestedBytes = 64 * 1024;
 constexpr int64_t kEndpointCooldownNs = 1500LL * kMsToNs;
 constexpr int64_t kDefaultIdleProbeMinNs = 10LL * kSecToNs;
 constexpr int64_t kDefaultIdleProbeMaxNs = 30LL * kSecToNs;
@@ -54,41 +46,13 @@ int64_t now_ns() noexcept {
         .count();
 }
 
-uint16_t read_be16(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
-}
-
-uint32_t read_be32(const uint8_t* p) noexcept {
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) |
-           uint32_t(p[3]);
-}
-
-uint64_t read_be64(const uint8_t* p) noexcept {
-    uint64_t v = 0;
-    for (size_t i = 0; i < 8; ++i) {
-        v = (v << 8) | uint64_t(p[i]);
-    }
-    return v;
-}
-
-void write_be16(uint8_t* p, uint16_t v) noexcept {
-    p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[1] = static_cast<uint8_t>(v & 0xFFu);
-}
-
-void write_be64(uint8_t* p, uint64_t v) noexcept {
-    for (size_t i = 0; i < 8; ++i) {
-        p[i] = static_cast<uint8_t>((v >> (8 * (7 - i))) & 0xFFu);
-    }
-}
-
 uint64_t random_u64() noexcept {
     uint64_t v = 0;
     (void)RAND_bytes(reinterpret_cast<uint8_t*>(&v), sizeof(v));
     return v;
 }
 
-// Uniform random integer in [lo, hi] inclusive.
+// Inclusive bounds keep probe and rekey deadlines within their allowed range.
 int64_t random_range_i64(int64_t lo, int64_t hi) noexcept {
     if (hi <= lo) return lo;
     const uint64_t span = static_cast<uint64_t>(hi - lo) + 1ULL;
@@ -122,820 +86,10 @@ int64_t compute_soft_rekey_offset_ns(uint32_t rekey_seconds) noexcept {
     return soft;
 }
 
-int send_no_sigpipe_flags() noexcept {
-#ifdef MSG_NOSIGNAL
-    return MSG_NOSIGNAL;
-#else
-    return 0;
-#endif
-}
-
-void apply_single_stream_lowat(int fd) noexcept {
-    if (fd < 0) return;
-#ifdef TCP_NOTSENT_LOWAT
-    int lowat = 65536;  // 64 KiB
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
-#endif
-}
-
-/// Owned direct TCP socket implementing `InboundStream` with instant cross-platform
-/// `abort()` wakeup via `StopPipe` and race-free descriptor lifetime (closed only
-/// in `~NitrogenSocketStream()` after worker threads join).
-class NitrogenSocketStream final : public InboundStream {
-public:
-    NitrogenSocketStream(int fd, bool single_stream_lowat) noexcept : fd_(fd) {
-        (void)abort_pipe_.open();
-        tune_tcp_socket(fd_);
-        if (single_stream_lowat) {
-            apply_single_stream_lowat(fd_);
-        }
-        set_tcp_socket_timeouts(fd_, /*rcv_ms=*/0, /*snd_ms=*/250);
-    }
-
-    ~NitrogenSocketStream() override {
-        abort();
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-        abort_pipe_.reset();
-    }
-
-    NitrogenSocketStream(const NitrogenSocketStream&) = delete;
-    NitrogenSocketStream& operator=(const NitrogenSocketStream&) = delete;
-
-    size_t read(uint8_t* buffer, size_t capacity) override {
-        if (capacity == 0) return 0;
-        for (;;) {
-            if (aborted_.load(std::memory_order_acquire)) return 0;
-            const int wait_rc = abort_pipe_.wait_readable(fd_, -1);
-            if (wait_rc <= 0) return 0;
-            ssize_t n = ::recv(fd_, buffer, capacity, 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            return static_cast<size_t>(n);
-        }
-    }
-
-    size_t write(const uint8_t* data, size_t length) override {
-        if (length == 0) return 0;
-        for (;;) {
-            if (aborted_.load(std::memory_order_acquire)) {
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            ssize_t w = ::send(fd_, data, length, send_no_sigpipe_flags());
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    if (aborted_.load(std::memory_order_acquire)) {
-                        throw OpenError(OpenError::Kind::Transport);
-                    }
-                    continue;
-                }
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            return static_cast<size_t>(w);
-        }
-    }
-
-    void close_write() override {
-        if (fd_ >= 0) {
-            (void)::shutdown(fd_, SHUT_WR);
-        }
-    }
-
-    void abort() override {
-        if (!aborted_.exchange(true, std::memory_order_acq_rel)) {
-            abort_pipe_.signal();
-            if (fd_ >= 0) {
-                (void)::shutdown(fd_, SHUT_RDWR);
-            }
-        }
-    }
-
-    int splice_read_fd() const override { return fd_; }
-    int splice_write_fd() const override { return fd_; }
-
-private:
-    int fd_{-1};
-    StopPipe abort_pipe_;
-    std::atomic<bool> aborted_{false};
-};
-
-DialedLinkStream dial_fallback_direct_tcp(const std::string& host,
-                                          uint16_t port,
-                                          bool single_stream_lowat,
-                                          const StopPipe& stop_pipe,
-                                          std::string& error) {
-    sockaddr_storage ss{};
-    socklen_t ss_len = 0;
-    int family = 0;
-    in_addr a4{};
-    in6_addr a6{};
-    if (::inet_pton(AF_INET, host.c_str(), &a4) == 1) {
-        family = AF_INET;
-        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
-        sin->sin_family = AF_INET;
-        sin->sin_port = htons(port);
-        sin->sin_addr = a4;
-        ss_len = sizeof(sockaddr_in);
-    } else if (::inet_pton(AF_INET6, host.c_str(), &a6) == 1) {
-        family = AF_INET6;
-        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
-        sin6->sin6_family = AF_INET6;
-        sin6->sin6_port = htons(port);
-        sin6->sin6_addr = a6;
-        ss_len = sizeof(sockaddr_in6);
-    } else if (host == "localhost") {
-        family = AF_INET;
-        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
-        sin->sin_family = AF_INET;
-        sin->sin_port = htons(port);
-        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        ss_len = sizeof(sockaddr_in);
-    } else {
-        error = "direct dial target is not a resolved IP literal";
-        return {};
-    }
-
-    int fd = ::socket(family, SOCK_STREAM, 0);
-    if (fd < 0) {
-        error = "socket() failed";
-        return {};
-    }
-    int fd_flags = ::fcntl(fd, F_GETFD, 0);
-    if (fd_flags >= 0) (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-
-    int fl = ::fcntl(fd, F_GETFL, 0);
-    if (fl < 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-        ::close(fd);
-        error = "fcntl(O_NONBLOCK) failed";
-        return {};
-    }
-
-    int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len);
-    if (rc < 0) {
-        if (errno != EINPROGRESS) {
-            ::close(fd);
-            error = "connect() failed";
-            return {};
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        for (;;) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
-                ::close(fd);
-                error = "connect() timed out";
-                return {};
-            }
-            int rem_ms = static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-            if (rem_ms <= 0) rem_ms = 1;
-            pollfd pfds[2] = {{fd, POLLOUT, 0}, {stop_pipe.fd(), POLLIN, 0}};
-            int nfds = (stop_pipe.fd() >= 0) ? 2 : 1;
-            int pr = ::poll(pfds, static_cast<nfds_t>(nfds), rem_ms);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                ::close(fd);
-                error = "poll() failed during connect";
-                return {};
-            }
-            if (pr == 0) {
-                ::close(fd);
-                error = "connect() timed out";
-                return {};
-            }
-            if (nfds == 2 && pfds[1].revents != 0) {
-                ::close(fd);
-                error = "dial cancelled";
-                return {};
-            }
-            break;
-        }
-        int so_err = 0;
-        socklen_t err_len = sizeof(so_err);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 || so_err != 0) {
-            ::close(fd);
-            error = "connect() rejected";
-            return {};
-        }
-    }
-
-    if (::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
-        ::close(fd);
-        error = "fcntl(blocking) failed";
-        return {};
-    }
-
-    DialedLinkStream out;
-    out.stream = std::make_shared<NitrogenSocketStream>(fd, single_stream_lowat);
-    out.sharing = CarrierSharing::Dedicated;
-    return out;
-}
-
-int bind_and_listen_tcp(const std::string& listen_ip, uint16_t port, std::string& error) {
-    sockaddr_storage ss{};
-    socklen_t ss_len = 0;
-    int family = 0;
-    in_addr a4{};
-    in6_addr a6{};
-    if (::inet_pton(AF_INET, listen_ip.c_str(), &a4) == 1) {
-        family = AF_INET;
-        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
-        sin->sin_family = AF_INET;
-        sin->sin_port = htons(port);
-        sin->sin_addr = a4;
-        ss_len = sizeof(sockaddr_in);
-    } else if (::inet_pton(AF_INET6, listen_ip.c_str(), &a6) == 1) {
-        family = AF_INET6;
-        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
-        sin6->sin6_family = AF_INET6;
-        sin6->sin6_port = htons(port);
-        sin6->sin6_addr = a6;
-        ss_len = sizeof(sockaddr_in6);
-    } else {
-        error = "listener address must be an IPv4 or IPv6 literal";
-        return -1;
-    }
-
-    int fd = ::socket(family, SOCK_STREAM, 0);
-    if (fd < 0) {
-        error = "listener socket() failed";
-        return -1;
-    }
-    int fd_flags = ::fcntl(fd, F_GETFD, 0);
-    if (fd_flags >= 0) (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-
-    int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (family == AF_INET6) {
-        int v6only = (listen_ip == "::") ? 0 : 1;
-        (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-    }
-#ifdef TCP_DEFER_ACCEPT
-    int defer_sec = 5;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer_sec, sizeof(defer_sec));
-#endif
-
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-        ::listen(fd, 64) < 0 || !prepare_listener(fd)) {
-        ::close(fd);
-        error = "listener bind/listen failed";
-        return -1;
-    }
-    return fd;
-}
-
-}  // namespace
-
-bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
-    if (text.empty()) return false;
-    const auto slash = text.find('/');
-    const std::string addr_str(
-        (slash == std::string_view::npos) ? text : text.substr(0, slash));
-
-    uint8_t raw_bytes[16]{};
-    uint8_t fam = 0;
-    in_addr a4{};
-    in6_addr a6{};
-    if (::inet_pton(AF_INET, addr_str.c_str(), &a4) == 1) {
-        fam = 4;
-        std::memcpy(raw_bytes, &a4, 4);
-    } else if (::inet_pton(AF_INET6, addr_str.c_str(), &a6) == 1) {
-        fam = 6;
-        std::memcpy(raw_bytes, &a6, 16);
-    } else {
-        return false;
-    }
-
-    const uint32_t max_bits = (fam == 4) ? 32u : 128u;
-    uint32_t pfx = max_bits;
-    if (slash != std::string_view::npos) {
-        const std::string_view pfx_part = text.substr(slash + 1);
-        if (pfx_part.empty() || pfx_part.size() > 3) return false;
-        pfx = 0;
-        for (char c : pfx_part) {
-            if (c < '0' || c > '9') return false;
-            pfx = pfx * 10u + static_cast<uint32_t>(c - '0');
-        }
-        if (pfx > max_bits) return false;
-    }
-
-    // Normalize IPv4-mapped IPv6 rules (`::ffff:a.b.c.d` with prefix in `96..128`)
-    // to canonical IPv4 so they match both native IPv4 and dual-stack `::ffff:` peers.
-    static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
-    if (fam == 6 && pfx >= 96 && std::memcmp(raw_bytes, kV4MappedPrefix, 12) == 0) {
-        fam = 4;
-        pfx -= 96;
-        std::memmove(raw_bytes, raw_bytes + 12, 4);
-        std::memset(raw_bytes + 4, 0, 12);
-    }
-
-    out = AllowCidrRule{};
-    out.family = fam;
-    out.prefix = static_cast<uint8_t>(pfx);
-    const size_t total_bytes = (fam == 4) ? 4 : 16;
-    const size_t full_bytes = pfx / 8;
-    const uint32_t rem_bits = pfx % 8;
-    for (size_t i = 0; i < full_bytes; ++i) {
-        out.mask[i] = 0xFFu;
-        out.net[i] = raw_bytes[i];
-    }
-    if (full_bytes < total_bytes && rem_bits > 0) {
-        const uint8_t m = static_cast<uint8_t>(0xFFu << (8u - rem_bits));
-        out.mask[full_bytes] = m;
-        out.net[full_bytes] = static_cast<uint8_t>(raw_bytes[full_bytes] & m);
-    }
-    return true;
-}
-
-namespace {
-
-using PeerIpKey = std::array<uint8_t, 17>;
-
-bool extract_peer_ip_key(int fd, PeerIpKey& out_key) noexcept {
-    if (fd < 0) return false;
-    sockaddr_storage ss{};
-    socklen_t slen = sizeof(ss);
-    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) != 0) {
-        return false;
-    }
-    out_key.fill(0);
-    if (ss.ss_family == AF_INET) {
-        out_key[0] = 4;
-        std::memcpy(out_key.data() + 1, &reinterpret_cast<const sockaddr_in*>(&ss)->sin_addr, 4);
-        return true;
-    }
-    if (ss.ss_family == AF_INET6) {
-        const uint8_t* b = reinterpret_cast<const uint8_t*>(
-            &reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_addr);
-        static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
-        if (std::memcmp(b, kV4MappedPrefix, 12) == 0) {
-            out_key[0] = 4;
-            std::memcpy(out_key.data() + 1, b + 12, 4);
-        } else {
-            out_key[0] = 6;
-            std::memcpy(out_key.data() + 1, b, 16);
-        }
-        return true;
-    }
-    return false;
-}
-
-bool peer_socket_matches_allow_from(int fd,
-                                    const std::vector<AllowCidrRule>& allow_list) noexcept {
-    if (allow_list.empty()) return true;
-    PeerIpKey key{};
-    if (!extract_peer_ip_key(fd, key)) {
-        return false;
-    }
-    for (const auto& rule : allow_list) {
-        if (rule.matches(key[0], key.data() + 1)) return true;
-    }
-    return false;
-}
-
-// Validates exact IPv4 or IPv6 packet framing and returns `0x40`, `0x60`, or `0` if invalid.
-uint8_t validate_ip_packet(std::span<const uint8_t> pkt, uint16_t max_mtu) noexcept {
-    if (pkt.size() < 20 || pkt.size() > max_mtu) return 0;
-    const uint8_t ver = static_cast<uint8_t>(pkt[0] >> 4);
-    if (ver == 4) {
-        const size_t ihl = size_t(pkt[0] & 0x0Fu) * 4;
-        if (ihl < 20 || ihl > pkt.size()) return 0;
-        const uint16_t total_len = read_be16(pkt.data() + 2);
-        if (total_len != pkt.size()) return 0;
-        return kRecordIpv4;
-    }
-    if (ver == 6) {
-        if (pkt.size() < 40) return 0;
-        const uint16_t payload_len = read_be16(pkt.data() + 4);
-        if (size_t(40) + size_t(payload_len) != pkt.size()) return 0;
-        return kRecordIpv6;
-    }
-    return 0;
-}
-
-// Compact SipHash-2-4 for per-link keyed 5-tuple / fragment-ID hashing.
-inline uint64_t rotl64(uint64_t x, int b) noexcept {
-    return (x << b) | (x >> (64 - b));
-}
-
-#define NITROGEN_SIPROUND()      \
-    do {                         \
-        v0 += v1;                \
-        v1 = rotl64(v1, 13);     \
-        v1 ^= v0;                \
-        v0 = rotl64(v0, 32);     \
-        v2 += v3;                \
-        v3 = rotl64(v3, 16);     \
-        v3 ^= v2;                \
-        v0 += v3;                \
-        v3 = rotl64(v3, 21);     \
-        v3 ^= v0;                \
-        v2 += v1;                \
-        v1 = rotl64(v1, 17);     \
-        v1 ^= v2;                \
-        v2 = rotl64(v2, 32);     \
-    } while (0)
-
-uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> in) noexcept {
-    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
-    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
-
-    const size_t full = in.size() & ~size_t(7);
-    for (size_t off = 0; off < full; off += 8) {
-        uint64_t m = 0;
-        for (size_t i = 0; i < 8; ++i) {
-            m |= uint64_t(in[off + i]) << (8 * i);
-        }
-        v3 ^= m;
-        NITROGEN_SIPROUND();
-        NITROGEN_SIPROUND();
-        v0 ^= m;
-    }
-
-    uint64_t b = uint64_t(in.size() & 0xFFu) << 56;
-    const size_t rem = in.size() - full;
-    for (size_t i = 0; i < rem; ++i) {
-        b |= uint64_t(in[full + i]) << (8 * i);
-    }
-    v3 ^= b;
-    NITROGEN_SIPROUND();
-    NITROGEN_SIPROUND();
-    v0 ^= b;
-    v2 ^= 0xFFULL;
-    NITROGEN_SIPROUND();
-    NITROGEN_SIPROUND();
-    NITROGEN_SIPROUND();
-    NITROGEN_SIPROUND();
-    return v0 ^ v1 ^ v2 ^ v3;
-}
-
-#undef NITROGEN_SIPROUND
-
-uint64_t mix64(uint64_t x) noexcept {
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebULL;
-    x ^= x >> 31;
-    return x;
-}
-
-// Extracts 5-tuple or `(src, dst, proto, frag_id)` across IPv4 and bounded IPv6
-// extension headers and hashes with the link's private SipHash-2-4 key.
-uint64_t compute_flow_signature(uint64_t k0,
-                                uint64_t k1,
-                                std::span<const uint8_t> pkt,
-                                uint32_t caller_hint) noexcept {
-    uint8_t key_buf[48]{};
-    size_t pos = 0;
-    const uint8_t ver = static_cast<uint8_t>(pkt[0] >> 4);
-    if (ver == 4 && pkt.size() >= 20) {
-        const size_t ihl = size_t(pkt[0] & 0x0Fu) * 4;
-        const uint8_t proto = pkt[9];
-        const uint16_t frag_field = read_be16(pkt.data() + 6);
-        const bool is_frag = (frag_field & 0x3FFFu) != 0;
-
-        key_buf[pos++] = 4;
-        key_buf[pos++] = proto;
-        key_buf[pos++] = is_frag ? 1 : 0;
-        std::memcpy(key_buf + pos, pkt.data() + 12, 8);  // src(4) + dst(4)
-        pos += 8;
-
-        if (is_frag) {
-            // All fragments of one IPv4 datagram share `(src, dst, proto, frag_id)`.
-            std::memcpy(key_buf + pos, pkt.data() + 4, 2);
-            pos += 2;
-        } else if ((proto == IPPROTO_TCP || proto == IPPROTO_UDP || proto == 132) &&
-                   ihl + 4 <= pkt.size()) {
-            std::memcpy(key_buf + pos, pkt.data() + ihl, 4);  // sport(2) + dport(2)
-            pos += 4;
-        } else if (proto == IPPROTO_ICMP && ihl + 8 <= pkt.size() &&
-                   (pkt[ihl] == 8 || pkt[ihl] == 0)) {
-            std::memcpy(key_buf + pos, pkt.data() + ihl + 4, 2);  // echo ID
-            pos += 2;
-        } else if (caller_hint != 0) {
-            std::memcpy(key_buf + pos, &caller_hint, 4);
-            pos += 4;
-        }
-    } else if (ver == 6 && pkt.size() >= 40) {
-        uint8_t next_hdr = pkt[6];
-        size_t off = 40;
-        bool is_frag = false;
-        uint32_t frag_id = 0;
-
-        // Bounded IPv6 extension-header walk (at most 8 headers).
-        for (size_t depth = 0; depth < 8; ++depth) {
-            if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
-                if (off + 2 > pkt.size()) break;
-                const size_t hlen = (size_t(pkt[off + 1]) + 1) * 8;
-                if (hlen == 0 || off + hlen > pkt.size()) break;
-                next_hdr = pkt[off];
-                off += hlen;
-            } else if (next_hdr == 51) {  // AH
-                if (off + 2 > pkt.size()) break;
-                const size_t hlen = (size_t(pkt[off + 1]) + 2) * 4;
-                if (hlen == 0 || off + hlen > pkt.size()) break;
-                next_hdr = pkt[off];
-                off += hlen;
-            } else if (next_hdr == 44) {  // IPv6 Fragment Header (8 bytes)
-                if (off + 8 > pkt.size()) break;
-                const uint8_t inner_nh = pkt[off];
-                const uint16_t frag_off_m = read_be16(pkt.data() + off + 2);
-                frag_id = read_be32(pkt.data() + off + 4);
-                next_hdr = inner_nh;
-                off += 8;
-                if ((frag_off_m & 0xFFF9u) != 0) {
-                    is_frag = true;
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        key_buf[pos++] = 6;
-        key_buf[pos++] = next_hdr;
-        key_buf[pos++] = is_frag ? 1 : 0;
-        std::memcpy(key_buf + pos, pkt.data() + 8, 32);  // src(16) + dst(16)
-        pos += 32;
-
-        if (is_frag) {
-            key_buf[pos++] = static_cast<uint8_t>((frag_id >> 24) & 0xFFu);
-            key_buf[pos++] = static_cast<uint8_t>((frag_id >> 16) & 0xFFu);
-            key_buf[pos++] = static_cast<uint8_t>((frag_id >> 8) & 0xFFu);
-            key_buf[pos++] = static_cast<uint8_t>(frag_id & 0xFFu);
-        } else if ((next_hdr == IPPROTO_TCP || next_hdr == IPPROTO_UDP || next_hdr == 132) &&
-                   off + 4 <= pkt.size()) {
-            std::memcpy(key_buf + pos, pkt.data() + off, 4);
-            pos += 4;
-        } else {
-            // Fall back to 20-bit IPv6 Flow Label (or caller hint).
-            key_buf[pos++] = static_cast<uint8_t>(pkt[1] & 0x0Fu);
-            key_buf[pos++] = pkt[2];
-            key_buf[pos++] = pkt[3];
-        }
-    }
-
-    uint64_t sig = siphash24(k0, k1, std::span<const uint8_t>(key_buf, pos));
-    if (sig == 0) sig = 1;  // reserve 0 for empty cache entry
-    return sig;
-}
-
-/// Bounded 4-way set-associative flow-to-slot cache (`1024 * 4 = 4096` entries,
-/// fixed allocation, zero dynamic growth).
-class BoundedFlowCache {
-public:
-    static constexpr size_t kNumSets = 1024;
-    static constexpr size_t kWays = 4;
-
-    struct Entry {
-        uint64_t sig{0};
-        uint32_t tick{0};
-        uint8_t slot{0};
-    };
-
-    BoundedFlowCache() : sets_(kNumSets) {}
-
-    void clear() noexcept {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto& s : sets_) {
-            s = {};
-        }
-        tick_ = 0;
-    }
-
-    uint8_t pick_slot(uint64_t sig, uint32_t usable_mask) noexcept {
-        if (usable_mask == 0) return 0;
-        std::lock_guard<std::mutex> lock(mu_);
-        const uint32_t now_tick = ++tick_;
-        auto& set = sets_[sig & (kNumSets - 1)];
-
-        for (auto& e : set) {
-            if (e.sig == sig) {
-                if (e.slot >= 1 && e.slot <= kMaxDataSlots &&
-                    ((usable_mask & (1u << e.slot)) != 0)) {
-                    e.tick = now_tick;
-                    return e.slot;
-                }
-                // Assigned slot failed: reassign via rendezvous hashing.
-                const uint8_t reassigned = rendezvous_select(sig, usable_mask);
-                e.slot = reassigned;
-                e.tick = now_tick;
-                return reassigned;
-            }
-        }
-
-        const uint8_t chosen = rendezvous_select(sig, usable_mask);
-        size_t victim = 0;
-        for (size_t i = 0; i < kWays; ++i) {
-            if (set[i].sig == 0) {
-                victim = i;
-                break;
-            }
-            if (set[i].tick < set[victim].tick) {
-                victim = i;
-            }
-        }
-        set[victim] = Entry{sig, now_tick, chosen};
-        return chosen;
-    }
-
-private:
-    static uint8_t rendezvous_select(uint64_t sig, uint32_t usable_mask) noexcept {
-        uint8_t best_slot = 0;
-        uint64_t best_score = 0;
-        for (uint8_t s = 1; s <= kMaxDataSlots; ++s) {
-            if ((usable_mask & (1u << s)) == 0) continue;
-            const uint64_t score = mix64(sig ^ (uint64_t(s) * 0x9e3779b97f4a7c15ULL));
-            if (best_slot == 0 || score > best_score) {
-                best_slot = s;
-                best_score = score;
-            }
-        }
-        return best_slot;
-    }
-
-    std::mutex mu_;
-    std::vector<std::array<Entry, kWays>> sets_;
-    uint32_t tick_{0};
-};
-
-struct QueuedControlFrame {
-    uint8_t kind{0};
-    std::vector<uint8_t> body;
-};
-
-struct QueuedDataRecord {
-    uint8_t kind{0};
-    std::vector<uint8_t> body;
-};
-
 struct CandidateWatch {
     uint64_t id{0};
     std::weak_ptr<InboundStream> io;
     int64_t deadline_ns{0};
-};
-
-/// One bound slot stream (`0..16`) owning its cipher state and TX queues.
-struct SlotStream {
-    uint8_t slot{0};
-    uint64_t generation{0};
-    uint64_t rel_epoch{0};
-    bool single_stream_lowat{false};
-    CarrierSharing sharing{CarrierSharing::Unknown};
-    std::string endpoint_name;
-    std::shared_ptr<InboundStream> io;
-    std::unique_ptr<CarrierSession> carrier;
-
-    int64_t activated_ns{0};
-    int64_t soft_rekey_deadline_ns{0};
-    int64_t hard_rekey_deadline_ns{0};
-
-    // Liveness & RTT state (protected by link `mu_`).
-    int64_t last_probe_check_rx_ns{0};
-    uint64_t last_probe_check_payload_tx{0};
-    int64_t next_probe_due_ns{0};
-    int64_t idle_entered_ns{0};
-    int64_t next_telemetry_due_ns{0};
-    bool idle_cadence_active{false};
-    bool probe_in_flight{false};
-    uint64_t pending_probe_token{0};
-    int64_t pending_probe_queued_ns{0};
-    int64_t pending_probe_wire_start_ns{0};
-    int64_t pending_probe_sent_ns{0};
-    int64_t pending_probe_deadline_ns{0};
-    int64_t pending_probe_rx_baseline_ns{0};
-    uint64_t pending_probe_tx_baseline{0};
-    uint32_t srtt_us{0};
-    bool replace_sent{false};
-
-    std::atomic<bool> closed{false};
-    std::atomic<bool> draining{false};
-    std::atomic<int64_t> active_write_since_ns{0};
-    std::atomic<size_t> atomic_queued_bytes{0};
-    std::atomic<uint64_t> payload_tx_records{0};
-    std::atomic<int64_t> last_payload_enqueue_ns{0};
-
-    std::mutex tx_mu;
-    std::condition_variable tx_cv;
-    std::deque<QueuedControlFrame> ctrl_queue;
-    std::deque<QueuedDataRecord> ip_queue;
-    size_t ip_queue_bytes{0};
-    bool bgp_data_ready{false};
-
-    bool is_congested(int64_t now) const noexcept {
-        if (closed.load(std::memory_order_relaxed) ||
-            draining.load(std::memory_order_relaxed)) {
-            return true;
-        }
-        if (atomic_queued_bytes.load(std::memory_order_relaxed) >= kSlotQueueCongestedBytes) {
-            return true;
-        }
-        const int64_t ws = active_write_since_ns.load(std::memory_order_relaxed);
-        return ws > 0 && (now - ws) >= kSlotWriteCongestedNs;
-    }
-
-    int64_t last_rx_authenticated_ns() const noexcept {
-        if (carrier) {
-            return carrier->last_rx_authenticated_ns();
-        }
-        return activated_ns;
-    }
-
-    void request_close() noexcept {
-        bool was_open = false;
-        {
-            std::lock_guard<std::mutex> lock(tx_mu);
-            was_open = !closed.exchange(true, std::memory_order_acq_rel);
-        }
-        if (was_open) {
-            if (io) io->abort();
-            tx_cv.notify_all();
-        }
-    }
-
-    bool enqueue_control(uint8_t kind, std::span<const uint8_t> body) {
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed)) return false;
-        if (kind == kRecordBgpAck && body.size() == 8) {
-            const uint64_t new_ack = read_be64(body.data());
-            for (auto& existing : ctrl_queue) {
-                if (existing.kind == kRecordBgpAck && existing.body.size() == 8) {
-                    if (new_ack > read_be64(existing.body.data())) {
-                        write_be64(existing.body.data(), new_ack);
-                    }
-                    tx_cv.notify_one();
-                    return true;
-                }
-            }
-            if (ctrl_queue.size() >= kMaxControlQueueFrames + kReservedBgpAckControlFrames) {
-                return false;
-            }
-        } else if (ctrl_queue.size() >= kMaxControlQueueFrames) {
-            return false;
-        }
-        QueuedControlFrame f;
-        f.kind = kind;
-        f.body.assign(body.begin(), body.end());
-        ctrl_queue.push_back(std::move(f));
-        tx_cv.notify_one();
-        return true;
-    }
-
-    void notify_bgp_tx() noexcept {
-        last_payload_enqueue_ns.store(now_ns(), std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed)) return;
-        bgp_data_ready = true;
-        tx_cv.notify_one();
-    }
-
-    bool enqueue_data_record(uint8_t kind, std::span<const uint8_t> body) {
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed) ||
-            draining.load(std::memory_order_relaxed)) {
-            return false;
-        }
-        if (ip_queue.size() >= kMaxSlotIpQueuePackets ||
-            ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
-            return false;
-        }
-        QueuedDataRecord rec;
-        rec.kind = kind;
-        rec.body.assign(body.begin(), body.end());
-        ip_queue.push_back(std::move(rec));
-        ip_queue_bytes += body.size();
-        atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
-        last_payload_enqueue_ns.store(now_ns(), std::memory_order_relaxed);
-        tx_cv.notify_one();
-        return true;
-    }
-
-    bool enqueue_ip(std::span<const uint8_t> pkt) {
-        const uint8_t ip_kind =
-            (!pkt.empty() && static_cast<uint8_t>(pkt[0] >> 4) == 4) ? kRecordIpv4 : kRecordIpv6;
-        return enqueue_data_record(ip_kind, pkt);
-    }
-
-    std::deque<QueuedDataRecord> take_leftover_data_records() noexcept {
-        std::lock_guard<std::mutex> lock(tx_mu);
-        std::deque<QueuedDataRecord> out;
-        out.swap(ip_queue);
-        ip_queue_bytes = 0;
-        atomic_queued_bytes.store(0, std::memory_order_relaxed);
-        return out;
-    }
-
-    size_t discard_leftover_ip() noexcept {
-        return take_leftover_data_records().size();
-    }
 };
 
 struct WorkerTask {
@@ -1015,7 +169,7 @@ public:
         return true;
     }
 
-    // ----------------------------------------------------------- PeerLink ---
+    // PeerLink
 
     bool send_ip_packet(std::span<const uint8_t> ip_packet, uint32_t flow_hash) override {
         if (stopped_.load(std::memory_order_acquire)) return false;
@@ -1030,13 +184,12 @@ public:
             cur_rel_epoch = active_rel_epoch_;
         }
 
+        const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
         if (use_rel_tx && rel_sender_) {
-            const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
             const uint32_t sig32 = static_cast<uint32_t>(sig ^ (sig >> 32)) | 1u;
             return rel_sender_->send_packet(ip_packet, sig32, cur_rel_epoch);
         }
 
-        const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
         auto target = select_target_slot(sig, /*stripe_ordinal=*/0,
                                          /*prefer_diverse_carrier=*/false);
         if (!target) return false;
@@ -1161,7 +314,7 @@ public:
         stop_pipe_.reset();
     }
 
-    // ----------------------------------------------------- BgpByteChannel ---
+    // BgpByteChannel
 
     size_t try_write(std::span<const uint8_t> bytes) override {
         if (bytes.empty() || stopped_.load(std::memory_order_acquire)) return 0;
@@ -1246,7 +399,7 @@ public:
     }
 
 private:
-    // --------------------------------------------------- Callback helpers ---
+    // Callback helpers
 
     void fire_packet_sink(std::span<const uint8_t> pkt) {
         if (stopped_.load(std::memory_order_acquire)) return;
@@ -1278,7 +431,7 @@ private:
         if (fn) fn();
     }
 
-    // --------------------------------------------------- Worker lifecycle ---
+    // Worker lifecycle
 
     void spawn_worker(std::function<void()> fn) {
         reap_finished_workers();
@@ -1417,7 +570,7 @@ private:
         }
     }
 
-    // ------------------------------------------- Metrics & State machine ---
+    // Metrics & State machine
 
     uint32_t usable_data_slot_mask_locked() const noexcept {
         uint32_t mask = 0;
@@ -1951,7 +1104,7 @@ private:
         return st;
     }
 
-    // ----------------------------------- Handshake & Binding I/O helpers ---
+    // Handshake & Binding I/O helpers
 
     bool send_raw_control_record(InboundStream& io,
                                  CarrierSession& carrier,
@@ -1997,7 +1150,7 @@ private:
         return true;
     }
 
-    // --------------------------------------------------- Steady-state I/O ---
+    // Steady-state I/O
 
     void run_slot_stream(std::shared_ptr<SlotStream> st) {
         if (st->single_stream_lowat && st->io) {
@@ -2081,52 +1234,10 @@ private:
             }
 
             std::optional<QueuedControlFrame> ctrl;
-            bool check_bgp = false;
-            data_batch.clear();
+            const auto work = st->take_next(stopped_, ctrl, data_batch);
+            if (work == SlotStream::Work::Closed) break;
 
-            {
-                std::unique_lock<std::mutex> lock(st->tx_mu);
-                st->tx_cv.wait(lock, [&]() {
-                    return st->closed.load(std::memory_order_relaxed) ||
-                           stopped_.load(std::memory_order_relaxed) || !st->ctrl_queue.empty() ||
-                           (st->slot == 0 && st->bgp_data_ready) || !st->ip_queue.empty();
-                });
-
-                if (st->closed.load(std::memory_order_relaxed) ||
-                    stopped_.load(std::memory_order_relaxed)) {
-                    break;
-                }
-
-                // Strict priority 1: control frames (ACK, PING, PONG, REPLACE).
-                if (!st->ctrl_queue.empty()) {
-                    ctrl = std::move(st->ctrl_queue.front());
-                    st->ctrl_queue.pop_front();
-                } else if (st->slot == 0 && st->bgp_data_ready) {
-                    // Strict priority 2: slot-0 BGP byte stream.
-                    check_bgp = true;
-                } else if (!st->ip_queue.empty()) {
-                    // Priority 3: coalesce up to 32 ready IP/FEC records (<= 16,432 B) into
-                    // one AEAD batch frame (0 us hold when 1 packet is queued).
-                    size_t batch_bytes = 0;
-                    while (!st->ip_queue.empty() && data_batch.size() < kMaxTxCoalesceRecords) {
-                        const size_t next_need = 3 + st->ip_queue.front().body.size();
-                        if (!data_batch.empty() &&
-                            batch_bytes + next_need > kCarrierMaxPlaintextBytes) {
-                            break;
-                        }
-                        QueuedDataRecord rec = std::move(st->ip_queue.front());
-                        st->ip_queue.pop_front();
-                        st->ip_queue_bytes -= rec.body.size();
-                        if (!rec.body.empty()) {
-                            batch_bytes += 3 + rec.body.size();
-                            data_batch.push_back(std::move(rec));
-                        }
-                    }
-                    st->atomic_queued_bytes.store(st->ip_queue_bytes, std::memory_order_relaxed);
-                }
-            }
-
-            if (ctrl.has_value()) {
+            if (work == SlotStream::Work::Control) {
                 uint64_t ping_tok = 0;
                 if (ctrl->kind == kRecordPing && ctrl->body.size() == 8) {
                     ping_tok = read_be64(ctrl->body.data());
@@ -2158,29 +1269,13 @@ private:
                 continue;
             }
 
-            if (check_bgp) {
-                uint64_t send_offset = 0;
+            if (work == SlotStream::Work::Bgp) {
                 size_t chunk_len = 0;
                 {
                     std::lock_guard<std::mutex> mlock(mu_);
-                    std::lock_guard<std::mutex> tlock(st->tx_mu);
-                    if (slots_[0] == st && tx_sent_ < tx_next_) {
-                        send_offset = tx_sent_;
-                        chunk_len = std::min<size_t>(static_cast<size_t>(tx_next_ - tx_sent_),
-                                                     kMaxBgpRecordPayload);
-                        bgp_chunk_buf.resize(8 + chunk_len);
-                        write_be64(bgp_chunk_buf.data(), send_offset);
-                        for (size_t i = 0; i < chunk_len; ++i) {
-                            bgp_chunk_buf[8 + i] =
-                                bgp_tx_ring_[(send_offset + i) & (kBgpTxRingCapacity - 1)];
-                        }
-                        tx_sent_ += chunk_len;
-                        st->bgp_data_ready = (tx_sent_ < tx_next_);
-                    } else {
-                        st->bgp_data_ready = false;
-                    }
+                    chunk_len = st->take_bgp_chunk(slots_[0] == st, tx_sent_, tx_next_,
+                                                   bgp_tx_ring_, bgp_chunk_buf);
                 }
-
                 if (chunk_len == 0) {
                     continue;
                 }
@@ -2474,11 +1569,8 @@ private:
             if (!has_session_) return;
 
             if (st->slot == 0) {
-                // Control slot 0 closed!
-                // 1) If still in Binding (`count > 0`, never attached any data slot),
-                //    expire the unconfirmed opening immediately (`Binding -> Down`).
-                // 2) If `count > 0` and zero data slots remain (`NoData`), transition to `Down`.
-                // 3) If `fast_failover_ms == 0`, grace is 0 -> transition immediately to `Down`.
+                // Multi-stream recovery requires a live data slot. An unconfirmed
+                // opening has no data path to preserve during the grace period.
                 uint16_t live_data = 0;
                 for (uint8_t s = 1; s <= negotiated_count_; ++s) {
                     if (slots_[s] && !slots_[s]->closed.load(std::memory_order_relaxed)) {
@@ -2535,7 +1627,7 @@ private:
         }
     }
 
-    // --------------------------------------------------------- Listener ---
+    // Listener
 
     void acceptor_loop() {
         while (!stopped_.load(std::memory_order_acquire)) {
@@ -2590,7 +1682,7 @@ private:
             }
 
             const bool lowat = (cfg_.effective_streams == 0);
-            auto io = std::make_shared<NitrogenSocketStream>(client_fd, lowat);
+            auto io = adopt_tcp_stream(client_fd, lowat);
             const uint64_t watch_id = register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
 
             spawn_worker([this, io = std::move(io), watch_id, peer_ip_key]() {
@@ -2898,7 +1990,7 @@ private:
         }
     }
 
-    // ----------------------------------------------------------- Dialer ---
+    // Dialer
 
     DialedLinkStream dial_stream_once(const std::string& pinned_ep, std::string& error) {
         if (spec_.dial) {
@@ -3444,7 +2536,7 @@ private:
         if (bgp_closed) fire_bgp_event();
     }
 
-    // ----------------------------------------- Liveness & Maintenance ---
+    // Liveness & Maintenance
 
     void maintenance_loop() {
         const int64_t probe_timeout_ns = int64_t(cfg_.probe_timeout_ms) * kMsToNs;
@@ -3473,7 +2565,8 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mu_);
 
-                // 1. Enforce 10-second handshake + binding deadline on pending candidates.
+                // Collect expired 10 s handshakes under mu_. Abort their I/O
+                // outside the lock so closing a candidate can reenter the link.
                 for (auto it = candidates_.begin(); it != candidates_.end();) {
                     auto io = it->io.lock();
                     if (!io) {
@@ -3486,8 +2579,8 @@ private:
                     }
                 }
 
-                // 2. Enforce 10-second opening timeout (`OPEN_OK` -> first data attachment)
-                //    and `fastFailoverMs` control recovery deadline.
+                // OPEN_OK allows 10 s for the first data slot. Recovery of
+                // an established control stream uses fastFailoverMs instead.
                 if (has_session_) {
                     if (opening_deadline_ns_ > 0 && !ever_had_data_slot_ &&
                         now >= opening_deadline_ns_) {
@@ -3502,7 +2595,6 @@ private:
                     }
                 }
 
-                // 3. Per-slot key budgets, liveness probes, and probe deadlines.
                 if (has_session_) {
                     for (uint8_t s = 0; s <= negotiated_count_; ++s) {
                         auto st = slots_[s];
@@ -3729,7 +2821,8 @@ private:
     std::array<bool, kMaxDataSlots + 1> slot_had_bound_{};
     std::array<bool, kMaxDataSlots + 1> slot_replace_requested_{};
 
-    // 64 KiB continuous BGP control rings (`slot = 0`).
+    // Slot zero keeps a 64 KiB retransmit ring and a 256 KiB receive ring.
+    // Resume offsets track received bytes separately from consumer credit.
     std::vector<uint8_t> bgp_tx_ring_;
     std::vector<uint8_t> bgp_rx_ring_;
     uint64_t tx_acked_{0};
@@ -3772,180 +2865,6 @@ private:
 };
 
 }  // namespace
-
-bool validate_nitrogen_link_spec(const LinkSpec& spec,
-                                 LinkDefaults* defaults_out,
-                                 ValidatedNitrogenConfig* parsed_out,
-                                 std::string& error) {
-    const std::string prefix = "link " + spec.name + ": ";
-    if (!spec.settings.is_object()) {
-        error = prefix + "settings must be a JSON object";
-        return false;
-    }
-
-    LinkDefaults defs{};
-    defs.streams = 4;
-    defs.probe_interval_ms = 1000;
-    defs.probe_timeout_ms = 3000;
-    defs.fast_failover_ms = 1500;
-    const uint8_t pre_streams = spec.streams_explicit ? spec.streams : defs.streams;
-    if (pre_streams >= 1) {
-        defs.bgp_keepalive_sec = 30;
-        defs.bgp_hold_time_sec = 90;
-    } else {
-        defs.bgp_keepalive_sec = 60;
-        defs.bgp_hold_time_sec = 180;
-    }
-    if (defaults_out != nullptr) {
-        *defaults_out = defs;
-    }
-
-    if (!spec.p2p_enabled && spec.port == 0) {
-        error = prefix + "port must be in 1..65535";
-        return false;
-    }
-    if (spec.mode == LinkMode::Dial) {
-        if (!spec.p2p_enabled && spec.address.empty()) {
-            error = prefix + "dialer requires address";
-            return false;
-        }
-        if (spec.p2p_enabled && spec.via.has_value()) {
-            error = prefix + "p2p dialer rejects via";
-            return false;
-        }
-        if (spec.via.has_value()) {
-            const std::string& v = *spec.via;
-            const bool ok_via = (v == "landing") || (v.rfind("landing:", 0) == 0 && v.size() > 8);
-            if (!ok_via) {
-                error = prefix + "via must be 'landing' or 'landing:<name>'";
-                return false;
-            }
-        }
-    } else {
-        if (spec.via.has_value()) {
-            error = prefix + "listener rejects via";
-            return false;
-        }
-        if ((!spec.p2p_enabled || !spec.listen.empty()) &&
-            dns_wire::ip_literal_family(spec.listen) == 0) {
-            error = prefix + "listener requires a literal IPv4 or IPv6 listen address";
-            return false;
-        }
-    }
-
-    const uint8_t eff_streams = spec.streams_explicit ? spec.streams : defs.streams;
-    if (eff_streams > kMaxDataSlots) {
-        error = prefix + "streams out of range (0..16)";
-        return false;
-    }
-
-    const uint16_t eff_mtu = (spec.mtu == 0) ? kDefaultLinkMtu : spec.mtu;
-    if (eff_mtu < kMinLinkMtu || eff_mtu > kMaxLinkMtu) {
-        error = prefix + "mtu out of range (1280..9000)";
-        return false;
-    }
-
-    const uint32_t eff_probe_interval =
-        (spec.probe_interval_ms != 0) ? spec.probe_interval_ms : defs.probe_interval_ms;
-    const uint32_t eff_probe_timeout =
-        (spec.probe_timeout_ms != 0) ? spec.probe_timeout_ms : defs.probe_timeout_ms;
-    if (eff_probe_interval == 0 || eff_probe_timeout <= eff_probe_interval) {
-        error = prefix + "probeTimeoutMs must be strictly greater than positive probeIntervalMs";
-        return false;
-    }
-    const uint32_t eff_failover =
-        (spec.fast_failover_explicit || spec.fast_failover_ms != 0)
-            ? spec.fast_failover_ms
-            : defs.fast_failover_ms;
-
-    LinkReliabilityConfig rel_cfg{};
-    if (spec.reliability.has_value()) {
-        if (spec.settings.contains("reliability")) {
-            error = prefix + "cannot specify both top-level reliability and settings.reliability";
-            return false;
-        }
-        rel_cfg = *spec.reliability;
-        if (rel_cfg.mode == LinkReliabilityMode::Off && rel_cfg.enabled) {
-            error = prefix + "reliability cannot enable mode 'off'";
-            return false;
-        }
-        if (rel_cfg.window_ms < 1 || rel_cfg.window_ms > 50 ||
-            rel_cfg.flush_ms < 1 || rel_cfg.flush_ms > 25 ||
-            rel_cfg.flush_ms > rel_cfg.window_ms ||
-            rel_cfg.jitter_buffer_ms > 20 ||
-            rel_cfg.jitter_buffer_ms > rel_cfg.window_ms ||
-            rel_cfg.data_shards < 2 || rel_cfg.data_shards > kMaxFecDataShards ||
-            rel_cfg.parity_shards < 1 || rel_cfg.parity_shards > kMaxFecParityShards ||
-            rel_cfg.small_packet_bytes > 1500) {
-            error = prefix + "reliability parameters out of range";
-            return false;
-        }
-    } else if (spec.settings.contains("reliability")) {
-        if (!parse_reliability_json_object(spec.name, spec.settings["reliability"], rel_cfg,
-                                           error)) {
-            return false;
-        }
-    }
-
-    std::vector<AllowCidrRule> allow_cidrs;
-    const bool has_top_allow = !spec.allow_from.empty();
-    const bool has_set_allow = spec.settings.contains("allowFrom");
-    if (has_top_allow && has_set_allow) {
-        error = prefix + "cannot specify both top-level allowFrom and settings.allowFrom";
-        return false;
-    }
-    if ((has_top_allow || has_set_allow) && spec.mode != LinkMode::Listen) {
-        error = prefix + "allowFrom is only valid on listen links";
-        return false;
-    }
-    if (has_top_allow) {
-        for (const auto& s : spec.allow_from) {
-            AllowCidrRule c{};
-            if (!parse_allow_from_cidr(s, c)) {
-                error = prefix + "invalid allowFrom entry '" + s + "'";
-                return false;
-            }
-            allow_cidrs.push_back(c);
-        }
-    } else if (has_set_allow) {
-        const auto& ja = spec.settings["allowFrom"];
-        if (!ja.is_array() || ja.empty()) {
-            error = prefix + "allowFrom must be a non-empty array of IP/CIDR strings";
-            return false;
-        }
-        for (const auto& item : ja) {
-            if (!item.is_string()) {
-                error = prefix + "allowFrom entry must be a string";
-                return false;
-            }
-            AllowCidrRule c{};
-            if (!parse_allow_from_cidr(item.get<std::string>(), c)) {
-                error = prefix + "invalid allowFrom entry '" + item.get<std::string>() + "'";
-                return false;
-            }
-            allow_cidrs.push_back(c);
-        }
-    }
-
-    ValidatedNitrogenConfig local_cfg;
-    ValidatedNitrogenConfig& dst = (parsed_out != nullptr) ? *parsed_out : local_cfg;
-    dst.defaults = defs;
-    dst.effective_streams = eff_streams;
-    dst.mtu = eff_mtu;
-    dst.probe_interval_ms = eff_probe_interval;
-    dst.probe_interval_explicit = (spec.probe_interval_ms != 0);
-    dst.probe_timeout_ms = eff_probe_timeout;
-    dst.fast_failover_ms = eff_failover;
-    dst.allow_from_cidrs = std::move(allow_cidrs);
-    dst.reliability = rel_cfg;
-
-    const bool load_files = (parsed_out != nullptr);
-    if (!parse_and_validate_carrier_settings(spec.name, spec.via.has_value(), spec.settings,
-                                             dst.carrier, error, load_files)) {
-        return false;
-    }
-    return true;
-}
 
 std::unique_ptr<PeerLink> create_nitrogen_peer_link(const LinkSpec& spec,
                                                     Stats& stats,

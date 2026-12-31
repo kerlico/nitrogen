@@ -1,4 +1,5 @@
 #include "reliability.hpp"
+#include "packet.hpp"
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -11,7 +12,6 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
-#include <set>
 
 namespace kerlico::nitrogen {
 
@@ -23,70 +23,6 @@ int64_t now_ns() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
-}
-
-uint16_t read_be16(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
-}
-
-uint32_t read_be32(const uint8_t* p) noexcept {
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) |
-           uint32_t(p[3]);
-}
-
-uint64_t read_be64(const uint8_t* p) noexcept {
-    uint64_t v = 0;
-    for (size_t i = 0; i < 8; ++i) {
-        v = (v << 8) | uint64_t(p[i]);
-    }
-    return v;
-}
-
-void write_be16(uint8_t* p, uint16_t v) noexcept {
-    p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[1] = static_cast<uint8_t>(v & 0xFFu);
-}
-
-void write_be32(uint8_t* p, uint32_t v) noexcept {
-    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[3] = static_cast<uint8_t>(v & 0xFFu);
-}
-
-void write_be64(uint8_t* p, uint64_t v) noexcept {
-    for (size_t i = 0; i < 8; ++i) {
-        p[i] = static_cast<uint8_t>((v >> (8 * (7 - i))) & 0xFFu);
-    }
-}
-
-bool validate_inner_ip_packet(std::span<const uint8_t> pkt, uint16_t max_mtu) noexcept {
-    if (pkt.size() < 20 || pkt.size() > max_mtu) return false;
-    const uint8_t ver = static_cast<uint8_t>(pkt[0] >> 4);
-    if (ver == 4) {
-        const size_t ihl = size_t(pkt[0] & 0x0Fu) * 4;
-        if (ihl < 20 || ihl > pkt.size()) return false;
-        return read_be16(pkt.data() + 2) == pkt.size();
-    }
-    if (ver == 6) {
-        if (pkt.size() < 40) return false;
-        return size_t(40) + size_t(read_be16(pkt.data() + 4)) == pkt.size();
-    }
-    return false;
-}
-
-bool read_strict_u64_json(const nlohmann::json& val, uint64_t& out) noexcept {
-    if (val.is_number_unsigned()) {
-        out = val.get<uint64_t>();
-        return true;
-    }
-    if (val.is_number_integer()) {
-        const int64_t v = val.get<int64_t>();
-        if (v < 0) return false;
-        out = static_cast<uint64_t>(v);
-        return true;
-    }
-    return false;
 }
 
 struct alignas(64) Gf256Tables {
@@ -191,7 +127,7 @@ bool invert_small_gf256_matrix(const uint8_t mat[kMaxFecParityShards][kMaxFecPar
 
 }  // namespace
 
-// ------------------------------------------------ GF(2^8) Cauchy Primitives ---
+// GF(2^8) Cauchy Primitives
 
 uint8_t gf256_mul(uint8_t a, uint8_t b) noexcept {
     if (a == 0 || b == 0) return 0;
@@ -337,7 +273,7 @@ bool cauchy_reconstruct_missing(
         }
     }
 
-    // 1. Subtract known data shards from the `r` chosen parity rows directly (zero padding copy).
+    // Subtract known data directly from the selected parity rows without copying padding.
     std::array<std::vector<uint8_t>, kMaxFecParityShards> residuals;
     for (size_t a = 0; a < r; ++a) {
         const auto pspan = parity_shards[parity_rows[a]];
@@ -358,7 +294,7 @@ bool cauchy_reconstruct_missing(
         }
     }
 
-    // 2. Invert the `r x r` Cauchy submatrix on the stack.
+    // Only the missing shards need an r-by-r inverse.
     uint8_t submat[kMaxFecParityShards][kMaxFecParityShards]{};
     uint8_t inv_mat[kMaxFecParityShards][kMaxFecParityShards]{};
     for (size_t a = 0; a < r; ++a) {
@@ -370,7 +306,6 @@ bool cauchy_reconstruct_missing(
         return false;
     }
 
-    // 3. Reconstruct and validate each missing IP packet.
     out_recovered.reserve(r);
     std::vector<uint8_t> rec_buf(coded_len, 0);
     for (size_t b = 0; b < r; ++b) {
@@ -393,7 +328,7 @@ bool cauchy_reconstruct_missing(
             }
         }
         std::span<const uint8_t> ip_view(rec_buf.data() + kRelVirtualPrefixBytes, rec_len);
-        if (!validate_inner_ip_packet(ip_view, max_mtu)) {
+        if (!validate_ip_packet(ip_view, max_mtu)) {
             out_recovered.clear();
             return false;
         }
@@ -405,134 +340,7 @@ bool cauchy_reconstruct_missing(
     return true;
 }
 
-// --------------------------------------------------- Configuration Helper ---
-
-bool parse_reliability_json_object(const std::string& link_name,
-                                   const nlohmann::json& jr,
-                                   LinkReliabilityConfig& out,
-                                   std::string& error) {
-    const std::string prefix = "link " + link_name + ": ";
-    if (!jr.is_object()) {
-        error = prefix + "reliability must be a JSON object";
-        return false;
-    }
-    static const std::set<std::string> kAllowedKeys = {
-        "enabled", "mode", "windowMs", "flushMs", "jitterBufferMs",
-        "dataShards", "parityShards", "smallPacketBytes", "stripeLandings",
-    };
-    for (auto it = jr.begin(); it != jr.end(); ++it) {
-        if (kAllowedKeys.count(it.key()) == 0) {
-            error = prefix + "unknown reliability option '" + it.key() + "'";
-            return false;
-        }
-    }
-
-    LinkReliabilityConfig rcfg;
-    rcfg.enabled = true;
-    bool explicit_enabled = false;
-    if (jr.contains("enabled")) {
-        if (!jr["enabled"].is_boolean()) {
-            error = prefix + "reliability enabled must be boolean";
-            return false;
-        }
-        rcfg.enabled = jr["enabled"].get<bool>();
-        explicit_enabled = true;
-    }
-    if (jr.contains("mode")) {
-        if (!jr["mode"].is_string()) {
-            error = prefix + "reliability mode must be string";
-            return false;
-        }
-        const std::string m = jr["mode"].get<std::string>();
-        if (m == "off") {
-            rcfg.mode = LinkReliabilityMode::Off;
-            if (!explicit_enabled) {
-                rcfg.enabled = false;
-            } else if (rcfg.enabled) {
-                error = prefix + "reliability cannot enable mode 'off'";
-                return false;
-            }
-        } else if (m == "adaptive") {
-            rcfg.mode = LinkReliabilityMode::Adaptive;
-        } else if (m == "fec") {
-            rcfg.mode = LinkReliabilityMode::Fec;
-        } else if (m == "duplicate") {
-            rcfg.mode = LinkReliabilityMode::Duplicate;
-        } else {
-            error = prefix + "unknown reliability mode '" + m + "'";
-            return false;
-        }
-    }
-    if (jr.contains("windowMs")) {
-        uint64_t wm = 0;
-        if (!read_strict_u64_json(jr["windowMs"], wm) || wm < 1 || wm > 50) {
-            error = prefix + "reliability windowMs must be in 1..50";
-            return false;
-        }
-        rcfg.window_ms = static_cast<uint32_t>(wm);
-    }
-    if (jr.contains("flushMs")) {
-        uint64_t fm = 0;
-        if (!read_strict_u64_json(jr["flushMs"], fm) || fm < 1 || fm > 25) {
-            error = prefix + "reliability flushMs must be in 1..25";
-            return false;
-        }
-        rcfg.flush_ms = static_cast<uint32_t>(fm);
-    } else if (rcfg.flush_ms > rcfg.window_ms) {
-        rcfg.flush_ms = rcfg.window_ms;
-    }
-    if (rcfg.flush_ms > rcfg.window_ms) {
-        error = prefix + "reliability flushMs cannot exceed windowMs";
-        return false;
-    }
-    if (jr.contains("jitterBufferMs")) {
-        uint64_t jm = 0;
-        if (!read_strict_u64_json(jr["jitterBufferMs"], jm) || jm > 20) {
-            error = prefix + "reliability jitterBufferMs must be in 0..20";
-            return false;
-        }
-        rcfg.jitter_buffer_ms = static_cast<uint32_t>(jm);
-    }
-    if (rcfg.jitter_buffer_ms > rcfg.window_ms) {
-        error = prefix + "reliability jitterBufferMs cannot exceed windowMs";
-        return false;
-    }
-    if (jr.contains("dataShards")) {
-        uint64_t ds = 0;
-        if (!read_strict_u64_json(jr["dataShards"], ds) || ds < 2 || ds > kMaxFecDataShards) {
-            error = prefix + "reliability dataShards must be in 2..16";
-            return false;
-        }
-        rcfg.data_shards = static_cast<uint8_t>(ds);
-    }
-    if (jr.contains("parityShards")) {
-        uint64_t ps = 0;
-        if (!read_strict_u64_json(jr["parityShards"], ps) || ps < 1 || ps > kMaxFecParityShards) {
-            error = prefix + "reliability parityShards must be in 1..4";
-            return false;
-        }
-        rcfg.parity_shards = static_cast<uint8_t>(ps);
-    }
-    if (jr.contains("smallPacketBytes")) {
-        uint64_t sb = 0;
-        if (!read_strict_u64_json(jr["smallPacketBytes"], sb) || sb > 1500) {
-            error = prefix + "reliability smallPacketBytes must be in 0..1500";
-            return false;
-        }
-        rcfg.small_packet_bytes = static_cast<uint16_t>(sb);
-    }
-    if (jr.contains("stripeLandings")) {
-        if (!jr["stripeLandings"].is_boolean()) {
-            error = prefix + "reliability stripeLandings must be boolean";
-            return false;
-        }
-        rcfg.stripe_landings = jr["stripeLandings"].get<bool>();
-    }
-    out = rcfg;
-    return true;
-}
-
-// ------------------------------------------------------ ReliabilitySender ---
+// ReliabilitySender
 
 ReliabilitySender::ReliabilitySender(LinkReliabilityConfig config, EmitRecordFn emit_fn)
     : cfg_(config), emit_fn_(std::move(emit_fn)) {
@@ -670,12 +478,9 @@ bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet,
         return ok_primary || ok_dup;
     }
 
-    // Systematic `GF(2^8)` Cauchy FEC path:
-    //   1. Assign `seq` and `(group_id, shard_idx)`.
-    //   2. Accumulate `[be64(seq) || be16(len) || ip_packet]` into `parity_acc_[0..M-1]` in place.
-    //   3. Transmit the unpadded `REL_DATA` frame IMMEDIATELY (`0 us` sender hold).
-    //   4. If this shard completed `data_shards` (`K`), emit `M` `REL_PARITY` frames right now;
-    //      otherwise arm the `flush_ms` micro-timer on shard 0.
+    // Include sequence and length in the parity accumulators so duplicates
+    // can interleave with FEC groups. Send each unpadded data record without
+    // waiting for the group to fill. Only parity waits for K or flush_ms.
     uint64_t seq = 0;
     uint32_t group_id = 0;
     uint32_t group_anchor_hash = flow_hash;
@@ -809,7 +614,7 @@ ReliabilityTxStats ReliabilitySender::stats() const noexcept {
     return s;
 }
 
-// ---------------------------------------------------- ReliabilityReceiver ---
+// ReliabilityReceiver
 
 void ReliabilityReceiver::RxFecGroup::reset(uint32_t gid, uint8_t mk, uint8_t pm) {
     group_id = gid;
@@ -942,8 +747,7 @@ void ReliabilityReceiver::drain_ready_locked(int64_t now, bool force_expired) {
     const int64_t jitter_ns = int64_t(cfg_.jitter_buffer_ms) * kMsToNs;
 
     for (;;) {
-        // 1. Drain any contiguous in-order prefix `[rx_base_seq_ ..)` whose optional
-        //    jitter-smoothing playout time (`arrival_ns + jitter_ns`) has elapsed.
+        // An in-order prefix still observes jitter delay unless forced to expire.
         bool drained_any = false;
         for (;;) {
             if (rx_base_seq_ >= kMaxValidRelSeq) break;
@@ -962,9 +766,8 @@ void ReliabilityReceiver::drain_ready_locked(int64_t now, bool force_expired) {
             return;
         }
 
-        // 2. A sequence gap exists at `rx_base_seq_` while `buffered_count_ > 0` future
-        //    packets wait. If `window_ms` (`5 ms`) has expired on this gap, advance past
-        //    the gap to the earliest buffered sequence number so hold delay never exceeds `window_ms`.
+        // Later arrivals cannot extend an existing gap's window_ms deadline.
+        // At expiry, resume at the earliest available sequence number.
         if (gap_opened_ns_ == 0) {
             gap_opened_ns_ = now;
         }
@@ -1182,7 +985,7 @@ bool ReliabilityReceiver::on_rel_data(std::span<const uint8_t> body,
     const uint8_t parity_m = body[14];
     std::span<const uint8_t> ip_pkt = body.subspan(kRelHeaderBytes);
 
-    if (!validate_inner_ip_packet(ip_pkt, negotiated_mtu)) return false;
+    if (!validate_ip_packet(ip_pkt, negotiated_mtu)) return false;
 
     if (fec_group == 0) {
         if (shard_idx != 0 || max_k != 0 || parity_m != 0) return false;

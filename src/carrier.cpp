@@ -10,13 +10,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <limits>
 #include <poll.h>
-#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -186,28 +183,6 @@ bool is_valid_printable_preamble(const uint8_t p[kCarrierPreambleBytes]) noexcep
     return true;
 }
 
-int hex_nibble(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
-int b64_sextet(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
-    if (c >= '0' && c <= '9') return 52 + (c - '0');
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-bool is_all_zero_32(const std::array<uint8_t, 32>& key) noexcept {
-    uint8_t acc = 0;
-    for (uint8_t b : key) acc |= b;
-    return acc == 0;
-}
-
 const EVP_AEAD* select_evp_aead(CarrierCipher cipher) noexcept {
     return (cipher == CarrierCipher::Aes256Gcm) ? EVP_aead_aes_256_gcm()
                                                 : EVP_aead_chacha20_poly1305();
@@ -268,63 +243,8 @@ bool one_shot_aead_open(CarrierCipher cipher,
     return ok == 1 && out_len == out_plain.size();
 }
 
-bool derive_pre_handshake_root(CarrierLinkConfig& cfg, std::string& error) {
-    uint8_t ikm[64]{};
-    size_t ikm_len = 0;
-    if (cfg.has_static_keys) {
-        uint8_t ss[32]{};
-        if (X25519(ss, cfg.local_static_private.data(), cfg.peer_static_public.data()) != 1) {
-            OPENSSL_cleanse(ss, sizeof(ss));
-            error = "static X25519 peer public key rejected";
-            return false;
-        }
-        std::memcpy(ikm, ss, 32);
-        ikm_len += 32;
-        OPENSSL_cleanse(ss, sizeof(ss));
-    }
-    if (cfg.has_psk) {
-        std::memcpy(ikm + ikm_len, cfg.psk.data(), 32);
-        ikm_len += 32;
-    }
-    if (ikm_len == 0) {
-        OPENSSL_cleanse(ikm, sizeof(ikm));
-        error = "missing authentication secret";
-        return false;
-    }
-
-    static constexpr char kSaltPrefix[] = "kerlico/nitrogen/v3/root";
-    uint8_t salt[sizeof(kSaltPrefix) - 1 + kCarrierLinkIdBytes]{};
-    std::memcpy(salt, kSaltPrefix, sizeof(kSaltPrefix) - 1);
-    std::memcpy(salt + sizeof(kSaltPrefix) - 1, cfg.link_id.data(), kCarrierLinkIdBytes);
-
-    uint8_t prk[32]{};
-    size_t prk_len = 0;
-    bool ok = HKDF_extract(prk, &prk_len, EVP_sha256(), ikm, ikm_len, salt, sizeof(salt)) == 1 &&
-              prk_len == 32;
-    OPENSSL_cleanse(ikm, sizeof(ikm));
-    if (!ok) {
-        OPENSSL_cleanse(prk, sizeof(prk));
-        error = "root key derivation failed";
-        return false;
-    }
-
-    ok = HKDF_expand(cfg.root_key.data(), cfg.root_key.size(), EVP_sha256(), prk, 32,
-                     reinterpret_cast<const uint8_t*>("root-key"), 8) == 1;
-    OPENSSL_cleanse(prk, sizeof(prk));
-    if (!ok) {
-        error = "root key expansion failed";
-        return false;
-    }
-    const std::span<const uint8_t, 32> codec_secret =
-        cfg.has_psk ? std::span<const uint8_t, 32>(cfg.psk)
-                    : std::span<const uint8_t, 32>(cfg.root_key);
-    cfg.link_codec = LowEntropyTable::from_psk(codec_secret);
-    cfg.root_ready = true;
-    return true;
-}
-
 // Derives per-connection handshake AEAD key, 24-bit header mask, outer-suffix key,
-// and fresh one-time `LowEntropyTable` (permuting the link's PSK-derived 128-symbol
+// and fresh one-time `LowEntropyTable` (permuting the link's 128-symbol
 // `link_alphabet`) from `(root_key, preamble12, info)`.
 bool derive_handshake_packet_keys(const std::array<uint8_t, 32>& root_key,
                                   const std::array<uint8_t, 128>& link_alphabet,
@@ -704,145 +624,7 @@ bool derive_session_directions(const std::array<uint8_t, 32>& root_key,
 
 }  // namespace
 
-// ---------------------------------------------------------------- Helpers ---
-
-bool parse_link_id_hex(std::string_view hex,
-                       std::array<uint8_t, kCarrierLinkIdBytes>& out) noexcept {
-    if (hex.size() != 2 * kCarrierLinkIdBytes) return false;
-    for (size_t i = 0; i < kCarrierLinkIdBytes; ++i) {
-        const int hi = hex_nibble(hex[2 * i]);
-        const int lo = hex_nibble(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-    return true;
-}
-
-bool decode_canonical_base64_32(std::string_view text,
-                                std::array<uint8_t, kCarrierKeyBytes>& out) noexcept {
-    if (text.size() != 44 || text[43] != '=') return false;
-    int vals[43];
-    for (size_t i = 0; i < 43; ++i) {
-        vals[i] = b64_sextet(text[i]);
-        if (vals[i] < 0) return false;
-    }
-    if ((vals[42] & 0x03) != 0) return false;
-
-    size_t out_pos = 0;
-    for (size_t g = 0; g < 10; ++g) {
-        const uint32_t acc = (uint32_t(vals[4 * g]) << 18) | (uint32_t(vals[4 * g + 1]) << 12) |
-                             (uint32_t(vals[4 * g + 2]) << 6) | uint32_t(vals[4 * g + 3]);
-        out[out_pos++] = static_cast<uint8_t>((acc >> 16) & 0xFFu);
-        out[out_pos++] = static_cast<uint8_t>((acc >> 8) & 0xFFu);
-        out[out_pos++] = static_cast<uint8_t>(acc & 0xFFu);
-    }
-    const uint32_t tail =
-        (uint32_t(vals[40]) << 12) | (uint32_t(vals[41]) << 6) | uint32_t(vals[42]);
-    out[out_pos++] = static_cast<uint8_t>((tail >> 10) & 0xFFu);
-    out[out_pos++] = static_cast<uint8_t>((tail >> 2) & 0xFFu);
-    return out_pos == kCarrierKeyBytes;
-}
-
-std::string encode_base64_32(const std::array<uint8_t, kCarrierKeyBytes>& bytes) {
-    static constexpr char kTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out(44, '=');
-    size_t in_pos = 0;
-    size_t out_pos = 0;
-    for (size_t g = 0; g < 10; ++g) {
-        const uint32_t acc = (uint32_t(bytes[in_pos]) << 16) | (uint32_t(bytes[in_pos + 1]) << 8) |
-                             uint32_t(bytes[in_pos + 2]);
-        in_pos += 3;
-        out[out_pos++] = kTable[(acc >> 18) & 0x3Fu];
-        out[out_pos++] = kTable[(acc >> 12) & 0x3Fu];
-        out[out_pos++] = kTable[(acc >> 6) & 0x3Fu];
-        out[out_pos++] = kTable[acc & 0x3Fu];
-    }
-    const uint32_t tail = (uint32_t(bytes[30]) << 10) | (uint32_t(bytes[31]) << 2);
-    out[out_pos++] = kTable[(tail >> 12) & 0x3Fu];
-    out[out_pos++] = kTable[(tail >> 6) & 0x3Fu];
-    out[out_pos++] = kTable[tail & 0x3Fu];
-    return out;
-}
-
-bool load_secret_key_file_32(const std::string& link_name,
-                             const char* field_name,
-                             const std::string& path,
-                             std::array<uint8_t, kCarrierKeyBytes>& out,
-                             std::string& error) {
-    const std::string prefix = "link " + link_name + ": " + field_name + " ";
-    if (path.empty()) {
-        error = prefix + "path is empty";
-        return false;
-    }
-
-    int flags = O_RDONLY | O_CLOEXEC;
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    const int fd = ::open(path.c_str(), flags);
-    if (fd < 0) {
-        error = prefix + "cannot be opened";
-        return false;
-    }
-
-    struct FdGuard {
-        int fd;
-        ~FdGuard() {
-            if (fd >= 0) ::close(fd);
-        }
-    } guard{fd};
-
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        error = prefix + "must be a regular file";
-        return false;
-    }
-    if ((st.st_mode & 0077) != 0) {
-        error = prefix + "has insecure file permissions (group/other access must be 0)";
-        return false;
-    }
-
-    char buf[64]{};
-    ssize_t total = 0;
-    while (total < static_cast<ssize_t>(sizeof(buf))) {
-        const ssize_t n = ::read(fd, buf + total, sizeof(buf) - static_cast<size_t>(total));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            OPENSSL_cleanse(buf, sizeof(buf));
-            error = prefix + "read failed";
-            return false;
-        }
-        if (n == 0) break;
-        total += n;
-    }
-
-    std::string_view sv(buf, static_cast<size_t>(total));
-    if (!sv.empty() && sv.back() == '\n') {
-        sv.remove_suffix(1);
-    }
-
-    bool ok = decode_canonical_base64_32(sv, out);
-    OPENSSL_cleanse(buf, sizeof(buf));
-    if (!ok) {
-        OPENSSL_cleanse(out.data(), out.size());
-        error = prefix + "does not contain a canonical 44-character Base64 32-byte key";
-        return false;
-    }
-    if (is_all_zero_32(out)) {
-        OPENSSL_cleanse(out.data(), out.size());
-        error = prefix + "must not be an all-zero key";
-        return false;
-    }
-    return true;
-}
-
-void derive_x25519_public(const std::array<uint8_t, kCarrierKeyBytes>& private_key,
-                          std::array<uint8_t, kCarrierKeyBytes>& public_out) noexcept {
-    X25519_public_from_private(public_out.data(), private_key.data());
-}
-
-// ------------------------------------------------------ CarrierReplayCache ---
+// CarrierReplayCache
 
 bool CarrierReplayCache::check_and_insert(
     const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
@@ -919,193 +701,7 @@ bool CarrierReplayCache::check_and_insert_locked(
     return true;
 }
 
-// ------------------------------------------------------- CarrierLinkConfig ---
-
-CarrierLinkConfig::~CarrierLinkConfig() {
-    OPENSSL_cleanse(local_static_private.data(), local_static_private.size());
-    OPENSSL_cleanse(psk.data(), psk.size());
-    OPENSSL_cleanse(root_key.data(), root_key.size());
-    link_codec.cleanse();
-}
-
-bool parse_and_validate_carrier_settings(const std::string& link_name,
-                                         bool has_via,
-                                         const nlohmann::json& settings,
-                                         CarrierLinkConfig& out,
-                                         std::string& error,
-                                         bool load_files) {
-    const std::string prefix = "link " + link_name + ": ";
-    if (!settings.is_object()) {
-        error = prefix + "settings must be a JSON object";
-        return false;
-    }
-
-    for (auto it = settings.begin(); it != settings.end(); ++it) {
-        const std::string& k = it.key();
-        if (k != "linkId" && k != "privateKeyFile" && k != "peerPublicKey" && k != "pskFile" &&
-            k != "cipher" && k != "rekeySeconds" && k != "lowEntropy" && k != "paddingMax" &&
-            k != "reliability" && k != "allowFrom") {
-            error = prefix + "unknown or forbidden setting '" + k + "'";
-            return false;
-        }
-    }
-
-    out = CarrierLinkConfig{};
-    out.padding_max = has_via ? 16 : 64;
-
-    if (!settings.contains("linkId") || !settings["linkId"].is_string() ||
-        !parse_link_id_hex(settings["linkId"].get<std::string>(), out.link_id)) {
-        error = prefix + "linkId must be a 32-digit hexadecimal string";
-        return false;
-    }
-
-    const bool has_priv = settings.contains("privateKeyFile");
-    const bool has_pub = settings.contains("peerPublicKey");
-    if (has_priv != has_pub) {
-        error = prefix + "privateKeyFile and peerPublicKey must be specified together";
-        return false;
-    }
-    out.has_static_keys = has_priv && has_pub;
-
-    std::string priv_path;
-    if (out.has_static_keys) {
-        if (!settings["privateKeyFile"].is_string() ||
-            settings["privateKeyFile"].get<std::string>().empty()) {
-            error = prefix + "privateKeyFile must be a non-empty file path";
-            return false;
-        }
-        priv_path = settings["privateKeyFile"].get<std::string>();
-
-        if (!settings["peerPublicKey"].is_string() ||
-            !decode_canonical_base64_32(settings["peerPublicKey"].get<std::string>(),
-                                        out.peer_static_public) ||
-            is_all_zero_32(out.peer_static_public)) {
-            error =
-                prefix + "peerPublicKey must be a canonical non-zero 44-character Base64 32-byte key";
-            return false;
-        }
-    }
-
-    std::string psk_path;
-    if (settings.contains("pskFile")) {
-        if (!settings["pskFile"].is_string() || settings["pskFile"].get<std::string>().empty()) {
-            error = prefix + "pskFile must be a non-empty file path";
-            return false;
-        }
-        psk_path = settings["pskFile"].get<std::string>();
-        out.has_psk = true;
-    }
-
-    if (!out.has_static_keys && !out.has_psk) {
-        error = prefix + "requires pskFile and/or privateKeyFile + peerPublicKey";
-        return false;
-    }
-
-    if (settings.contains("cipher")) {
-        if (!settings["cipher"].is_string()) {
-            error = prefix + "cipher must be a string";
-            return false;
-        }
-        const std::string c = settings["cipher"].get<std::string>();
-        if (c == "aes-256-gcm") {
-            out.cipher = CarrierCipher::Aes256Gcm;
-        } else if (c == "chacha20-poly1305") {
-            out.cipher = CarrierCipher::ChaCha20Poly1305;
-        } else {
-            error = prefix + "cipher must be 'aes-256-gcm' or 'chacha20-poly1305'";
-            return false;
-        }
-    }
-
-    if (settings.contains("lowEntropy")) {
-        if (!settings["lowEntropy"].is_boolean()) {
-            error = prefix + "lowEntropy must be a boolean";
-            return false;
-        }
-        out.low_entropy = settings["lowEntropy"].get<bool>();
-    }
-
-    if (settings.contains("paddingMax")) {
-        const auto& pm = settings["paddingMax"];
-        uint64_t val = 0;
-        bool valid_int = false;
-        if (pm.is_number_unsigned()) {
-            val = pm.get<uint64_t>();
-            valid_int = true;
-        } else if (pm.is_number_integer()) {
-            const int64_t s = pm.get<int64_t>();
-            if (s >= 0) {
-                val = static_cast<uint64_t>(s);
-                valid_int = true;
-            }
-        }
-        if (!valid_int || val > 255) {
-            error = prefix + "paddingMax must be an integer in 0..255";
-            return false;
-        }
-        out.padding_max = static_cast<uint8_t>(val);
-    }
-
-    if (settings.contains("rekeySeconds")) {
-        const auto& rs = settings["rekeySeconds"];
-        uint64_t val = 0;
-        bool valid_int = false;
-        if (rs.is_number_unsigned()) {
-            val = rs.get<uint64_t>();
-            valid_int = true;
-        } else if (rs.is_number_integer()) {
-            const int64_t s = rs.get<int64_t>();
-            if (s > 0) {
-                val = static_cast<uint64_t>(s);
-                valid_int = true;
-            }
-        } else if (rs.is_number_float()) {
-            const double d = rs.get<double>();
-            if (std::isfinite(d) && d >= 1.0 && d <= 604800.0 && std::floor(d) == d) {
-                val = static_cast<uint64_t>(d);
-                valid_int = true;
-            }
-        }
-        if (!valid_int || val < 1 || val > 604800) {
-            error = prefix + "rekeySeconds must be an integer in 1..604800";
-            return false;
-        }
-        out.rekey_seconds = static_cast<uint32_t>(val);
-    }
-
-    if (load_files) {
-        if (out.has_static_keys) {
-            if (!load_secret_key_file_32(link_name, "privateKeyFile", priv_path,
-                                         out.local_static_private, error)) {
-                return false;
-            }
-            derive_x25519_public(out.local_static_private, out.local_static_public);
-            if (CRYPTO_memcmp(out.local_static_public.data(), out.peer_static_public.data(),
-                              kCarrierKeyBytes) == 0) {
-                out = CarrierLinkConfig{};
-                error = prefix + "peerPublicKey matches local privateKeyFile (self-pin rejected)";
-                return false;
-            }
-        }
-        if (out.has_psk) {
-            if (!load_secret_key_file_32(link_name, "pskFile", psk_path, out.psk, error)) {
-                out = CarrierLinkConfig{};
-                return false;
-            }
-        }
-        std::string rerr;
-        if (!derive_pre_handshake_root(out, rerr)) {
-            out = CarrierLinkConfig{};
-            error = prefix + rerr;
-            return false;
-        }
-        out.replay_cache = std::make_shared<CarrierReplayCache>();
-    }
-
-    return true;
-}
-
-// --------------------------------------------------- CarrierDirectionState ---
+// CarrierDirectionState
 
 CarrierDirectionState::CarrierDirectionState() noexcept {
     EVP_AEAD_CTX_zero(&ctx_);
@@ -1272,7 +868,7 @@ bool CarrierDirectionState::open(std::span<const uint8_t, kCarrierHeaderBytes> m
     return true;
 }
 
-// ---------------------------------------------------------- CarrierSession ---
+// CarrierSession
 
 CarrierSession::CarrierSession() noexcept = default;
 
@@ -1775,7 +1371,7 @@ bool CarrierSession::receive_record(InboundStream& io,
     return true;
 }
 
-// ------------------------------------------------------------ Handshakes ---
+// Handshakes
 
 namespace {
 

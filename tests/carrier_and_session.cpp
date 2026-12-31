@@ -2,6 +2,7 @@
 #include "kerlico/module/module.hpp"
 #include "low_entropy.hpp"
 #include "session.hpp"
+#include "slot_stream.hpp"
 
 #include <openssl/rand.h>
 
@@ -14,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -23,6 +25,7 @@
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <set>
 #include <string>
 #include <sys/socket.h>
@@ -748,15 +751,12 @@ void test_multistream_session_bgp_and_hitless_rekey() {
     hub->stop();
 }
 
-// 5. Verify 0-byte idle silence (no 1 Hz heartbeat pulse during `10..30 s` idle window)
-//    AND listener `allowFrom` source-IP / CIDR whitelist enforcement.
 void test_idle_heartbeat_suppression_and_allow_from_acl() {
     std::array<uint8_t, 32> psk{};
     (void)RAND_bytes(psk.data(), 32);
     TempSecretFile fpsk(encode_base64_32(psk) + "\n");
     const auto& mod = modules::nitrogen();
 
-    // 5a. Listener `allowFrom` rejects non-whitelisted `127.0.0.1` immediately on accept()!
     {
         const uint16_t port = pick_free_tcp_port();
         Stats st_hub;
@@ -776,25 +776,38 @@ void test_idle_heartbeat_suppression_and_allow_from_acl() {
         auto hub = mod.make_link(hub_spec, st_hub, err);
         assert(hub != nullptr);
 
-        // Dialing from 127.0.0.1 must be torn down immediately by `allowFrom` before handshake.
+        // SO_LINGER resets denied connections immediately. On loopback the
+        // reset can arrive before connect() returns. A timeout is not a denial.
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         assert(fd >= 0);
         sockaddr_in sin{};
         sin.sin_family = AF_INET;
         sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         sin.sin_port = htons(port);
-        assert(::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0);
-        timeval tv{1, 0};
-        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        uint8_t buf[32];
-        const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-        assert(r <= 0);  // 0 (EOF) or -1 (ECONNRESET from SO_LINGER RST), 0 bytes leaked!
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0) {
+#ifdef TCP_DEFER_ACCEPT
+            // The listener cannot apply allowFrom until the kernel reports a
+            // connection. A silent client would only exercise the defer timer.
+            const uint8_t first_byte = 'A';
+            ssize_t sent;
+            do {
+                sent = ::send(fd, &first_byte, 1, MSG_NOSIGNAL);
+            } while (sent < 0 && errno == EINTR);
+            assert(sent == 1 || (sent < 0 && (errno == ECONNRESET || errno == EPIPE)));
+#endif
+            timeval tv{1, 0};
+            assert(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+            uint8_t buf[32];
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            assert(n == 0 || (n < 0 && errno == ECONNRESET));
+        } else {
+            assert(errno == ECONNRESET);
+        }
         ::close(fd);
         hub->stop();
     }
 
-    // 5b. Whitelisted `127.0.0.0/8` connects cleanly and stays 100% silent (`0` wire bytes)
-    //     across 2.2 seconds of idle time (no 1 Hz heartbeat pulse)!
+    // The 2.2-second idle interval spans two heartbeat periods.
     {
         const uint16_t port = pick_free_tcp_port();
         Stats stats_spoke, stats_hub;
@@ -1214,10 +1227,60 @@ void test_replay_cache_psk_alphabet_and_carrier_hardening() {
     }
 }
 
+void test_slot_queue_lifetime() {
+    SlotStream slot;
+    std::atomic<bool> stopped{false};
+    std::optional<QueuedControlFrame> ctrl;
+    std::vector<QueuedDataRecord> data;
+    const std::array<uint8_t, 3> payload{1, 2, 3};
+
+    // The producer can release its buffer immediately. Control and BGP
+    // remain ahead of the queued IP data even when they arrive later.
+    auto source = payload;
+    assert(slot.enqueue_data_record(kRecordIpv4, source));
+    source.fill(0);
+    slot.notify_bgp_tx();
+    assert(slot.enqueue_control(kRecordPing, {}));
+    assert(slot.take_next(stopped, ctrl, data) == SlotStream::Work::Control);
+    assert(ctrl && ctrl->kind == kRecordPing && data.empty());
+    assert(slot.take_next(stopped, ctrl, data) == SlotStream::Work::Bgp);
+    assert(!ctrl && data.empty());
+
+    std::vector<uint8_t> ring(kBgpTxRingCapacity);
+    ring.back() = 17;
+    ring.front() = 23;
+    uint64_t sent = ring.size() - 1;
+    std::vector<uint8_t> chunk;
+    assert(slot.take_bgp_chunk(false, sent, ring.size() + 1, ring, chunk) == 0);
+    assert(sent == ring.size() - 1 && chunk.empty());
+    slot.notify_bgp_tx();
+    assert(slot.take_next(stopped, ctrl, data) == SlotStream::Work::Bgp);
+    assert(slot.take_bgp_chunk(true, sent, ring.size() + 1, ring, chunk) == 2);
+    assert(sent == ring.size() + 1);
+    assert(chunk.size() == 10 && read_be64(chunk.data()) == ring.size() - 1);
+    assert(chunk[8] == 17 && chunk[9] == 23);
+    assert(slot.take_next(stopped, ctrl, data) == SlotStream::Work::Data);
+    assert(data.size() == 1 && data[0].kind == kRecordIpv4);
+    assert(data[0].body == std::vector<uint8_t>(payload.begin(), payload.end()));
+
+    // Retirement blocks new writes but retains queued data for migration.
+    assert(slot.enqueue_data_record(kRecordIpv6, payload));
+    slot.request_close();
+    slot.request_close();
+    assert(!slot.enqueue_control(kRecordPing, {}));
+    assert(!slot.enqueue_data_record(kRecordIpv4, payload));
+    assert(slot.take_next(stopped, ctrl, data) == SlotStream::Work::Closed);
+    auto remaining = slot.take_leftover_data_records();
+    assert(remaining.size() == 1 && remaining.front().kind == kRecordIpv6);
+    assert(slot.take_leftover_data_records().empty());
+    assert(slot.atomic_queued_bytes.load() == 0);
+}
+
 }  // namespace
 
 int main() {
     const size_t baseline_fds = count_open_fds();
+    test_slot_queue_lifetime();
     test_low_entropy_statistics_and_length_diversity();
     test_active_probe_silence_replay_and_short_writes();
     test_config_validation_and_secret_hygiene();

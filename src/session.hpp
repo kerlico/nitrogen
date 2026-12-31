@@ -1,10 +1,10 @@
 #pragma once
 
-/// Nitrogen authenticated peer-link session layer (`PeerLink` and
-/// `BgpByteChannel`), multiplexing the `64 KiB` continuous BGP byte stream and
-/// IPv4/IPv6 packets over the unified low-entropy polymorphic TCP carrier.
+// The SDK consumes BGP as a reliable byte stream and IP as whole packets.
+// Only slot zero carries BGP offsets, even when IP traffic uses multiple slots.
 
 #include "carrier.hpp"
+#include "packet.hpp"
 #include "kerlico/module/module.hpp"
 #include "reliability.hpp"
 
@@ -24,8 +24,6 @@ inline constexpr uint8_t kRecordBgpAck = 0x11;
 inline constexpr uint8_t kRecordPing = 0x20;
 inline constexpr uint8_t kRecordPong = 0x21;
 inline constexpr uint8_t kRecordReplace = 0x22;
-inline constexpr uint8_t kRecordIpv4 = 0x40;
-inline constexpr uint8_t kRecordIpv6 = 0x60;
 
 inline constexpr uint8_t kMaxDataSlots = 16;
 inline constexpr uint16_t kMinLinkMtu = 1280;
@@ -82,8 +80,8 @@ struct ValidatedNitrogenConfig {
     uint32_t rekey_seconds() const noexcept { return carrier.rekey_seconds; }
 };
 
-/// Pure validator for `ProtocolModule::validate_link`. Populates `defaults_out`
-/// when non-null and `parsed_out` when non-null.
+// Validation with a null parsed_out never opens key files. Link creation
+// requests parsed settings and loads secrets only after structural checks.
 bool validate_nitrogen_link_spec(const LinkSpec& spec,
                                  LinkDefaults* defaults_out,
                                  ValidatedNitrogenConfig* parsed_out,

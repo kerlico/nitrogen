@@ -1,5 +1,5 @@
 # kerlico/nitrogen — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-nitrogen LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -8,9 +8,17 @@ endif()
 option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
 add_library(kerlico-nitrogen STATIC
+  src/carrier_config.cpp
+  src/carrier_config.hpp
+  src/flow.cpp
+  src/flow.hpp
+  src/packet.hpp
+  src/tcp_stream.cpp
+  src/tcp_stream.hpp
   src/low_entropy.cpp
   src/carrier.cpp
   src/reliability.cpp
+  src/slot_stream.hpp
   src/session.cpp
   src/module.cpp)
 target_include_directories(kerlico-nitrogen PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

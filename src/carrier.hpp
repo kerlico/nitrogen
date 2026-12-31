@@ -1,23 +1,8 @@
 #pragma once
 
-/// Unified Nitrogen low-entropy polymorphic TCP carrier:
-/// - 1-RTT ephemeral-X25519 PFS handshake (`M1 -> M2`) pre-authenticated under
-///   pinned X25519 static keys and/or a 32-byte PSK (`K_root`), using a
-///   per-link PSK-derived 128-symbol low-entropy base alphabet and a 12-byte
-///   sanitized printable-ASCII preamble salt (`preamble[12]`) to derive a
-///   fresh per-connection `15-to-17` `LowEntropyTable`, ChaCha20-masked
-///   24-bit frame header, 1-byte-granularity full-printable-ASCII outer suffix
-///   (`36..99` B, optional `\r\n` trailer), back-to-back initial TCP write
-///   segmentation, `±300 s` timestamp + three-epoch `4096`-slot `nonce_i`
-///   anti-replay cache, and unified randomized zero-response probe draining.
-/// - Batched AEAD data frames (`AES-256-GCM` default or `ChaCha20-Poly1305`)
-///   packing multiple queued sub-records up to `16,436` B per seal, masking a
-///   24-bit header (`plain_len` + `outer_suffix_len` + check bits) via a
-///   ChaCha20 keystream, encoding bodies through a link-keyed, session-permuted
-///   `15-to-17` aperiodic codec (`popcount < 3.36`, full 256-byte support), and
-///   appending 1-byte-granularity outer printable-ASCII suffixes across a
-///   multiple-of-17 length span (`0..16` or `0..33` B) so wire lengths carry
-///   uniform mod-17 and mod-8 coverage.
+// Each TCP stream has independent handshake and directional frame state.
+// Link configuration and the replay cache are shared across streams. See
+// docs/design.md for the 1-RTT handshake and authenticated batch layout.
 
 #include "kerlico/outbound/outbound.hpp"
 #include "low_entropy.hpp"
@@ -139,8 +124,8 @@ struct CarrierLinkConfig {
     bool has_psk{false};
     std::array<uint8_t, kCarrierKeyBytes> psk{};
 
-    // Precomputed pre-handshake root key and PSK-derived per-link low-entropy table
-    // (populated when `load_files == true`).
+    // Validation does not derive keys. Construction initializes the alphabet
+    // from the PSK when present, otherwise from the derived root key.
     bool root_ready{false};
     std::array<uint8_t, kCarrierKeyBytes> root_key{};
     LowEntropyTable link_codec{};
