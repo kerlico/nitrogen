@@ -1351,7 +1351,8 @@ private:
 
     std::shared_ptr<SlotStream> select_target_slot(uint64_t flow_sig,
                                                    uint8_t stripe_ordinal,
-                                                   bool prefer_diverse_carrier) {
+                                                   bool prefer_diverse_carrier,
+                                                   uint64_t disjoint_group_key = 0) {
         const int64_t now = now_ns();
         uint8_t cur_count = 0;
         uint32_t usable_mask = 0;
@@ -1381,6 +1382,92 @@ private:
             return idx >= 1 && idx <= negotiated_count_ && ((usable_mask & (1u << idx)) != 0) &&
                    slots_[idx] && !slots_[idx]->closed.load(std::memory_order_relaxed);
         };
+
+        // Per-FEC-group / per-1+1-pair slot disjointness: prevent multiple shards of the same
+        // group from colliding onto one slot even when `uncongested_mask` changes mid-group.
+        if (disjoint_group_key != 0 && negotiated_count_ >= 2 && std::popcount(usable_mask) >= 2) {
+            DisjointSlotGroup* tracker = nullptr;
+            for (auto& entry : disjoint_slot_groups_) {
+                if (entry.key == disjoint_group_key) {
+                    tracker = &entry;
+                    break;
+                }
+            }
+            if (tracker == nullptr) {
+                tracker = &disjoint_slot_groups_[disjoint_slot_cursor_];
+                disjoint_slot_cursor_ =
+                    (disjoint_slot_cursor_ + 1) & (disjoint_slot_groups_.size() - 1);
+                tracker->key = disjoint_group_key;
+                tracker->used_mask = 0;
+                tracker->primary_slot = 0;
+            }
+
+            uint32_t cand_mask = 0;
+            if (uncongested_mask != 0) {
+                cand_mask = uncongested_mask & ~tracker->used_mask;
+                if (cand_mask == 0) {
+                    if (stripe_ordinal == 1 && std::popcount(uncongested_mask) < 2) {
+                        // Only 1 uncongested slot exists and copy 0 already took it; place copy 1
+                        // on a distinct usable slot so 1+1 duplication stays slot-diverse.
+                        cand_mask = usable_mask & ~tracker->used_mask;
+                    }
+                    if (cand_mask == 0) {
+                        tracker->used_mask = 0;
+                        cand_mask = uncongested_mask;
+                    }
+                }
+            } else {
+                cand_mask = usable_mask & ~tracker->used_mask;
+                if (cand_mask == 0) {
+                    tracker->used_mask = 0;
+                    cand_mask = usable_mask;
+                }
+            }
+
+            std::array<uint8_t, kMaxDataSlots> cand_ring{};
+            size_t cand_n = 0;
+            for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                if (((cand_mask & (1u << s)) != 0) && is_usable(s)) {
+                    cand_ring[cand_n++] = s;
+                }
+            }
+            if (cand_n > 0) {
+                uint8_t chosen = cand_ring[0];
+                if (stripe_ordinal == 0 && ((cand_mask & (1u << primary_idx)) != 0) &&
+                    is_usable(primary_idx)) {
+                    chosen = primary_idx;
+                } else {
+                    size_t anchor = 0;
+                    for (size_t i = 0; i < cand_n; ++i) {
+                        if (cand_ring[i] >= primary_idx) {
+                            anchor = i;
+                            break;
+                        }
+                    }
+                    chosen = cand_ring[(anchor + stripe_ordinal) % cand_n];
+                    if (prefer_diverse_carrier && tracker->primary_slot >= 1 &&
+                        tracker->primary_slot <= negotiated_count_ &&
+                        slots_[tracker->primary_slot]) {
+                        const std::string& p_ep = slots_[tracker->primary_slot]->endpoint_name;
+                        if (!p_ep.empty() && slots_[chosen]->endpoint_name == p_ep) {
+                            for (size_t off = 0; off < cand_n; ++off) {
+                                const uint8_t alt = cand_ring[(anchor + stripe_ordinal + off) % cand_n];
+                                if (!slots_[alt]->endpoint_name.empty() &&
+                                    slots_[alt]->endpoint_name != p_ep) {
+                                    chosen = alt;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tracker->primary_slot == 0) {
+                    tracker->primary_slot = chosen;
+                }
+                tracker->used_mask |= (1u << chosen);
+                return slots_[chosen];
+            }
+        }
 
         // Build the active rotation ring (`uncongested` slots first; fall back to `usable` slots
         // only when every slot is congested, or when `stripe_ordinal >= 1` needs >= 2 distinct
@@ -1444,8 +1531,19 @@ private:
                                  uint8_t stripe_ordinal,
                                  bool prefer_diverse_carrier) {
         if (stopped_.load(std::memory_order_acquire)) return false;
+        uint64_t disjoint_key = 0;
+        if ((record_kind == kRecordRelData || record_kind == kRecordRelParity) &&
+            body.size() >= 12) {
+            const uint32_t fec_grp = read_be32(body.data() + 8);
+            if (fec_grp != 0) {
+                disjoint_key = (1ULL << 62) | uint64_t(fec_grp);
+            } else if (record_kind == kRecordRelData) {
+                const uint64_t seq = read_be64(body.data());
+                disjoint_key = (2ULL << 62) | (seq & ((1ULL << 62) - 1ULL));
+            }
+        }
         const uint64_t sig = mix64(uint64_t(flow_hash == 0 ? 1u : flow_hash) ^ hash_k0_);
-        auto target = select_target_slot(sig, stripe_ordinal, prefer_diverse_carrier);
+        auto target = select_target_slot(sig, stripe_ordinal, prefer_diverse_carrier, disjoint_key);
         if (!target) return false;
         if (target->enqueue_data_record(record_kind, body)) {
             return true;
@@ -1679,6 +1777,8 @@ private:
         pinned_endpoint_.clear();
         endpoint_cooldown_until_ns_.clear();
         flow_cache_.clear();
+        disjoint_slot_groups_.fill({});
+        disjoint_slot_cursor_ = 0;
 
         session_open_.store(false, std::memory_order_release);
         if (!bgp_tx_ring_.empty()) {
@@ -3340,6 +3440,14 @@ private:
     uint64_t next_probe_token_{0};
     uint64_t next_candidate_id_{0};
     std::vector<CandidateWatch> candidates_;
+
+    struct DisjointSlotGroup {
+        uint64_t key{0};
+        uint32_t used_mask{0};
+        uint8_t primary_slot{0};
+    };
+    std::array<DisjointSlotGroup, 64> disjoint_slot_groups_{};
+    size_t disjoint_slot_cursor_{0};
 
     std::array<std::shared_ptr<SlotStream>, kMaxDataSlots + 1> slots_{};
     std::array<uint64_t, kMaxDataSlots + 1> slot_highest_gen_{};
