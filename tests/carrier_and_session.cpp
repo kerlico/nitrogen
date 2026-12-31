@@ -25,6 +25,7 @@
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <set>
 #include <string>
 #include <sys/socket.h>
@@ -784,6 +785,16 @@ void test_idle_heartbeat_suppression_and_allow_from_acl() {
         sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         sin.sin_port = htons(port);
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0) {
+#ifdef TCP_DEFER_ACCEPT
+            // The listener cannot apply allowFrom until the kernel reports a
+            // connection. A silent client would only exercise the defer timer.
+            const uint8_t first_byte = 'A';
+            ssize_t sent;
+            do {
+                sent = ::send(fd, &first_byte, 1, MSG_NOSIGNAL);
+            } while (sent < 0 && errno == EINTR);
+            assert(sent == 1 || (sent < 0 && (errno == ECONNRESET || errno == EPIPE)));
+#endif
             timeval tv{1, 0};
             assert(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
             uint8_t buf[32];
