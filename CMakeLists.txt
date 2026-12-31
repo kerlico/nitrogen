@@ -36,7 +36,7 @@ if(KERLICO_BUILD_TESTS)
     LIBS kerlico-nitrogen kerlico-crypto nitrogen-gmssl)
   kerlico_add_test(nitrogen_link_e2e
     SOURCES tests/link_e2e.cpp
-    LIBS kerlico-nitrogen kerlico-ipstack kerlico-crypto nitrogen-gmssl)
+    LIBS kerlico-nitrogen kerlico-server kerlico-ipstack kerlico-crypto nitrogen-gmssl)
   set_tests_properties(nitrogen_noise_and_session nitrogen_ipsec nitrogen_link_e2e
     PROPERTIES TIMEOUT 90)
 endif()

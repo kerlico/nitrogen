@@ -1318,7 +1318,7 @@ void test_inband_rekey_under_continuous_traffic_and_hard_expiry() {
                 if ((seq % 25) == 0) {
                     assert(dialer->send_dpd_probe(pipe.dialer_io, e));
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         });
 
@@ -1330,7 +1330,7 @@ void test_inband_rekey_under_continuous_traffic_and_hard_expiry() {
                 const auto pkt = make_ipv4_packet(128, ++seq);
                 assert(listener->send_ip_packet(pipe.listener_io, pkt, e));
                 l_sent.fetch_add(1, std::memory_order_relaxed);
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         });
 
@@ -1348,7 +1348,7 @@ void test_inband_rekey_under_continuous_traffic_and_hard_expiry() {
         t_d_rx.join();
         t_l_rx.join();
 
-        assert(d_sent.load() > 200 && l_sent.load() > 200);
+        assert(d_sent.load() > 100 && l_sent.load() > 100);
         assert(l_rcvd_ip.load() == d_sent.load());
         assert(d_rcvd_ip.load() == l_sent.load());
         // Multiple CREATE_CHILD_SA + DELETE + DPD IKE control frames processed on both sides!

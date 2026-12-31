@@ -784,11 +784,18 @@ public:
         }
 
         if (spec_.mode == LinkMode::Listen) {
-            listener_fd_ = bind_and_listen_tcp(spec_.listen, spec_.port, error);
-            if (listener_fd_ < 0) {
-                error = "link " + spec_.name + ": " + error;
+            if (spec_.p2p_enabled && !spec_.accept) {
+                error = "link " + spec_.name + ": p2p listener requires accept callback";
                 stop_pipe_.reset();
                 return false;
+            }
+            if (!spec_.accept) {
+                listener_fd_ = bind_and_listen_tcp(spec_.listen, spec_.port, error);
+                if (listener_fd_ < 0) {
+                    error = "link " + spec_.name + ": " + error;
+                    stop_pipe_.reset();
+                    return false;
+                }
             }
         }
 
@@ -875,6 +882,9 @@ public:
     void stop() override {
         if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
         stop_pipe_.signal();
+        if (spec_.cancel_io) {
+            spec_.cancel_io();
+        }
 
         std::vector<std::shared_ptr<SlotStream>> active_streams;
         std::vector<std::shared_ptr<InboundStream>> pending_ios;
@@ -1940,6 +1950,29 @@ private:
 
     void acceptor_loop() {
         while (!stopped_.load(std::memory_order_acquire)) {
+            if (spec_.accept) {
+                std::string aerr;
+                std::shared_ptr<InboundStream> io = spec_.accept(aerr);
+                if (!io) {
+                    if (stopped_.load(std::memory_order_acquire)) break;
+                    continue;
+                }
+                if (pending_handshakes_.load(std::memory_order_relaxed) >= kMaxPendingHandshakes) {
+                    io->abort();
+                    continue;
+                }
+                pending_handshakes_.fetch_add(1, std::memory_order_acq_rel);
+                if (cfg_.effective_streams == 0) {
+                    apply_single_stream_lowat(io->splice_write_fd());
+                }
+                const uint64_t watch_id =
+                    register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
+                spawn_worker([this, io = std::move(io), watch_id]() {
+                    handle_listener_candidate(io, watch_id);
+                });
+                continue;
+            }
+
             int client_fd = accept_client(listener_fd_, stop_pipe_);
             if (client_fd < 0) break;
 
@@ -3038,13 +3071,17 @@ bool validate_nitrogen_link_spec(const LinkSpec& spec,
         *defaults_out = defs;
     }
 
-    if (spec.port == 0) {
+    if (!spec.p2p_enabled && spec.port == 0) {
         error = prefix + "port must be in 1..65535";
         return false;
     }
     if (spec.mode == LinkMode::Dial) {
-        if (spec.address.empty()) {
+        if (!spec.p2p_enabled && spec.address.empty()) {
             error = prefix + "dialer requires address";
+            return false;
+        }
+        if (spec.p2p_enabled && spec.via.has_value()) {
+            error = prefix + "p2p dialer rejects via";
             return false;
         }
         if (spec.via.has_value()) {
@@ -3060,7 +3097,8 @@ bool validate_nitrogen_link_spec(const LinkSpec& spec,
             error = prefix + "listener rejects via";
             return false;
         }
-        if (dns_wire::ip_literal_family(spec.listen) == 0) {
+        if ((!spec.p2p_enabled || !spec.listen.empty()) &&
+            dns_wire::ip_literal_family(spec.listen) == 0) {
             error = prefix + "listener requires a literal IPv4 or IPv6 listen address";
             return false;
         }

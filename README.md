@@ -1,6 +1,6 @@
 # kerlico/nitrogen
 
-Encrypted router-to-router peer links for [Kerlico](https://github.com/kerlico/kerlico), carrying IPv4/IPv6 transit packets and an in-band MP-BGP byte channel over direct TCP or an existing landing:
+Encrypted router-to-router peer links for [Kerlico](https://github.com/kerlico/kerlico), carrying IPv4/IPv6 transit packets and an in-band MP-BGP byte channel over direct TCP, an existing landing, or opt-in upstream-assisted P2P hole punching:
 
 - **Native `noise` framing**: Noise Protocol Framework rev 34 (`Noise_IK` and `Noise_IKpsk2` with X25519, ChaCha20-Poly1305 or AES-256-GCM, and SHA-256), 19-byte record overhead, multi-stream keyed 5-tuple / fragment-ID rendezvous striping, and hitless control-slot replacement.
 - **Enterprise `ipsec-tcp` framing**: user-space RFC 9329 (`IKETCP`) + RFC 7296 IKEv2 + RFC 7383 `SKF` encrypted fragmentation + RFC 4303 direct tunnel-mode ESP with zero cleartext domain names or certificates, in-band `CREATE_CHILD_SA` rekeying, and RFC 7296 §2.4 `INFORMATIONAL` DPD.
