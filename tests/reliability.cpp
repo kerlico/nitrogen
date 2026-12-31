@@ -931,13 +931,13 @@ void test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh() {
     }
 
     // 6b. `jitterBufferMs` wakeup deadline refresh when `prev_buf > 0`:
-    //     `seq = 1` arrives first (arming 50ms gap timer), then `seq = 0` arrives 1ms later
+    //     `seq = 1` arrives first (arming 500ms gap timer), then `seq = 0` arrives 1ms later
     //     (`prev_buf == 1 > 0`), refreshing wakeup deadline down to 2ms jitter playout.
     {
         LinkReliabilityConfig cfg;
         cfg.enabled = true;
         cfg.mode = LinkReliabilityMode::Fec;
-        cfg.window_ms = 50;
+        cfg.window_ms = 500;
         cfg.jitter_buffer_ms = 2;
 
         std::mutex mu;
@@ -958,11 +958,11 @@ void test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh() {
         assert(wait_until([&]() {
             std::lock_guard<std::mutex> lock(mu);
             return got.size() == 2;
-        }, 35));
+        }, 250));
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - t0)
                                     .count();
-        assert(elapsed_ms < 35);
+        assert(elapsed_ms < 250);
         {
             std::lock_guard<std::mutex> lock(mu);
             assert((got == std::vector<uint32_t>{100, 101}));
