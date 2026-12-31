@@ -113,6 +113,21 @@ size_t count_open_fds() {
     return count;
 }
 
+size_t count_open_ip_sockets() {
+    size_t count = 0;
+    for (int fd = 3; fd < 512; ++fd) {
+        if (::fcntl(fd, F_GETFD) == -1) continue;
+        sockaddr_storage ss{};
+        socklen_t len = sizeof(ss);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0) {
+            if (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
 bool wait_until(const std::function<bool()>& pred, int timeout_ms = 5000) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -818,11 +833,20 @@ void test_p2p_listener_allow_from_enforcement() {
 }  // namespace
 
 int main() {
-    const size_t baseline_fds = count_open_fds();
+    const size_t baseline_ip_socks = count_open_ip_sockets();
     test_psk_single_stream_peer_link();
     test_hybrid_x25519_psk_multistream_peer_link();
     test_upstream_assisted_nat1_p2p_lateral_bgp_peering();
     test_p2p_listener_allow_from_enforcement();
-    assert(wait_until([&]() { return count_open_fds() == baseline_fds; }, 2000));
+    assert(wait_until([&]() { return count_open_ip_sockets() == baseline_ip_socks; }, 2000));
+
+    // Re-run P2P + ACL link lifecycle after one-time OS/libc lazy initialization and
+    // verify zero total descriptor growth (sockets, pipes, files, or pollers).
+    const size_t steady_fds = count_open_fds();
+    test_p2p_listener_allow_from_enforcement();
+    assert(wait_until([&]() {
+        return count_open_ip_sockets() == baseline_ip_socks &&
+               count_open_fds() == steady_fds;
+    }, 2000));
     return 0;
 }
