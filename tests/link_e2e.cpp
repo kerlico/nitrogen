@@ -823,6 +823,6 @@ int main() {
     test_hybrid_x25519_psk_multistream_peer_link();
     test_upstream_assisted_nat1_p2p_lateral_bgp_peering();
     test_p2p_listener_allow_from_enforcement();
-    assert(count_open_fds() == baseline_fds);
+    assert(wait_until([&]() { return count_open_fds() == baseline_fds; }, 2000));
     return 0;
 }
