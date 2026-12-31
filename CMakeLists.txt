@@ -18,6 +18,7 @@ add_library(kerlico-nitrogen STATIC
   src/low_entropy.cpp
   src/carrier.cpp
   src/reliability.cpp
+  src/candidate_registry.hpp
   src/slot_stream.hpp
   src/session.cpp
   src/module.cpp)
@@ -34,9 +35,11 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
+  # Compile the launch hook into the test copy only.
   kerlico_add_test(nitrogen_carrier_and_session
-    SOURCES tests/carrier_and_session.cpp
+    SOURCES tests/carrier_and_session.cpp src/session.cpp
     LIBS kerlico-nitrogen kerlico-crypto)
+  target_compile_definitions(nitrogen_carrier_and_session PRIVATE KERLICO_NITROGEN_TEST_WORKER_START)
   kerlico_add_test(nitrogen_link_e2e
     SOURCES tests/link_e2e.cpp
     LIBS kerlico-nitrogen kerlico-server kerlico-ipstack kerlico-crypto)

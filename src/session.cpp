@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "candidate_registry.hpp"
 #include "slot_stream.hpp"
 
 #include "kerlico/core/domain.hpp"
@@ -18,15 +19,21 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <system_error>
 #include <unistd.h>
 #include <vector>
 
 namespace kerlico::nitrogen {
+
+#ifdef KERLICO_NITROGEN_TEST_WORKER_START
+void before_worker_start();
+#endif
 
 namespace {
 
@@ -85,12 +92,6 @@ int64_t compute_soft_rekey_offset_ns(uint32_t rekey_seconds) noexcept {
     if (soft >= hard_ns && hard_ns > 1) soft = hard_ns - 1;
     return soft;
 }
-
-struct CandidateWatch {
-    uint64_t id{0};
-    std::weak_ptr<InboundStream> io;
-    int64_t deadline_ns{0};
-};
 
 struct WorkerTask {
     std::atomic<bool> finished{false};
@@ -244,12 +245,7 @@ public:
                     s.reset();
                 }
             }
-            for (auto& w : candidates_) {
-                if (auto io = w.io.lock()) {
-                    pending_ios.push_back(std::move(io));
-                }
-            }
-            candidates_.clear();
+            pending_ios = candidates_.collect(std::nullopt);
             has_session_ = false;
             negotiated_count_ = 0;
             session_open_.store(false, std::memory_order_release);
@@ -301,8 +297,7 @@ public:
             }
             tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
             rx_next_ = rx_read_offset_ = last_acked_rx_ = 0;
-            pending_handshakes_ = 0;
-            pending_handshakes_by_ip_.clear();
+            candidates_.reset_listener();
         }
         OPENSSL_cleanse(&hash_k0_, sizeof(hash_k0_));
         OPENSSL_cleanse(&hash_k1_, sizeof(hash_k1_));
@@ -433,57 +428,64 @@ private:
 
     // Worker lifecycle
 
-    void spawn_worker(std::function<void()> fn) {
+    template <class Task>
+    static bool launch_thread(CompactThread& thread, Task task) {
+        try {
+#ifdef KERLICO_NITROGEN_TEST_WORKER_START
+            before_worker_start();
+#endif
+            thread = CompactThread(std::move(task));
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        } catch (const std::system_error&) {
+            return false;
+        }
+    }
+
+    // Allocate the list node before creating a joinable thread. Publishing
+    // the node with splice cannot allocate or invalidate the worker's pointer.
+    template <class Task>
+    [[nodiscard]] bool spawn_worker(Task task) {
         reap_finished_workers();
-        auto task = std::make_shared<WorkerTask>();
-        WorkerTask* raw = task.get();
-        task->thread = CompactThread([raw, f = std::move(fn)]() {
-            f();
-            raw->finished.store(true, std::memory_order_release);
-        });
-        std::lock_guard<std::mutex> lock(workers_mu_);
-        workers_.push_back(std::move(task));
+        std::list<WorkerTask> pending;
+        try {
+            pending.emplace_back();
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        std::lock_guard lock(workers_mu_);
+        if (stopped_.load(std::memory_order_acquire)) return false;
+        auto* worker = &pending.front();
+        auto run = [worker, task = std::move(task)]() mutable {
+            task();
+            worker->finished.store(true, std::memory_order_release);
+        };
+        if (!launch_thread(worker->thread, std::move(run))) return false;
+        workers_.splice(workers_.end(), pending);
+        return true;
     }
 
-    void reap_finished_workers() {
-        std::vector<std::shared_ptr<WorkerTask>> done;
+    // Never join while holding workers_mu_. Shutdown joins the acceptor and
+    // dialer first, so no producer can publish another worker during the drain.
+    void join_workers(bool finished_only) {
+        std::list<WorkerTask> batch;
         {
-            std::lock_guard<std::mutex> lock(workers_mu_);
+            std::lock_guard lock(workers_mu_);
             for (auto it = workers_.begin(); it != workers_.end();) {
-                if ((*it)->finished.load(std::memory_order_acquire) &&
-                    !(*it)->thread.is_current_thread()) {
-                    done.push_back(std::move(*it));
-                    it = workers_.erase(it);
-                } else {
-                    ++it;
-                }
+                auto current = it++;
+                if (finished_only && !current->finished.load(std::memory_order_acquire)) continue;
+                if (current->thread.is_current_thread()) continue;
+                batch.splice(batch.end(), workers_, current);
             }
         }
-        for (auto& w : done) {
-            if (w->thread.joinable()) w->thread.join();
+        for (auto& worker : batch) {
+            if (worker.thread.joinable()) worker.thread.join();
         }
     }
 
-    void join_all_workers() {
-        for (;;) {
-            std::vector<std::shared_ptr<WorkerTask>> batch;
-            {
-                std::lock_guard<std::mutex> lock(workers_mu_);
-                for (auto it = workers_.begin(); it != workers_.end();) {
-                    if (!(*it)->thread.is_current_thread()) {
-                        batch.push_back(std::move(*it));
-                        it = workers_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            if (batch.empty()) break;
-            for (auto& w : batch) {
-                if (w->thread.joinable()) w->thread.join();
-            }
-        }
-    }
+    void reap_finished_workers() { join_workers(true); }
+    void join_all_workers() { join_workers(false); }
 
     uint64_t register_candidate_watch(const std::shared_ptr<InboundStream>& io,
                                       int64_t deadline_ns) {
@@ -494,8 +496,7 @@ private:
             if (stopping_ || stopped_.load(std::memory_order_acquire)) {
                 abort_now = true;
             } else {
-                id = ++next_candidate_id_;
-                candidates_.push_back(CandidateWatch{id, io, deadline_ns});
+                id = candidates_.watch(io, deadline_ns);
             }
         }
         if (abort_now && io) {
@@ -504,53 +505,14 @@ private:
         return id;
     }
 
-    void unregister_candidate_watch(uint64_t id) {
-        if (id == 0) return;
-        std::lock_guard<std::mutex> lock(mu_);
-        candidates_.erase(
-            std::remove_if(candidates_.begin(), candidates_.end(),
-                           [id](const CandidateWatch& w) { return w.id == id; }),
-            candidates_.end());
-    }
-
-    bool try_acquire_pending_handshake(int fd, std::optional<PeerIpKey>& ip_key_out) {
-        ip_key_out.reset();
+    bool try_acquire_pending_handshake(int fd, std::optional<PeerIpKey>& peer) {
         PeerIpKey key{};
-        const bool has_ip = extract_peer_ip_key(fd, key);
+        peer.reset();
+        if (extract_peer_ip_key(fd, key)) peer = key;
 
-        std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_ || stopped_.load(std::memory_order_relaxed) ||
-            pending_handshakes_ >= kMaxPendingHandshakes) {
-            return false;
-        }
-        if (has_ip) {
-            auto& cnt = pending_handshakes_by_ip_[key];
-            if (cnt >= kMaxPendingHandshakesPerIp) {
-                if (cnt == 0) pending_handshakes_by_ip_.erase(key);
-                return false;
-            }
-            ++cnt;
-            ip_key_out = key;
-        }
-        ++pending_handshakes_;
-        return true;
-    }
-
-    void release_pending_handshake(const std::optional<PeerIpKey>& ip_key) noexcept {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (pending_handshakes_ > 0) {
-            --pending_handshakes_;
-        }
-        if (ip_key.has_value()) {
-            const auto it = pending_handshakes_by_ip_.find(*ip_key);
-            if (it != pending_handshakes_by_ip_.end()) {
-                if (it->second <= 1) {
-                    pending_handshakes_by_ip_.erase(it);
-                } else {
-                    --it->second;
-                }
-            }
-        }
+        std::lock_guard lock(mu_);
+        return !stopping_ && !stopped_.load(std::memory_order_relaxed) &&
+               candidates_.reserve_listener(peer);
     }
 
     void maybe_enqueue_bgp_ack_locked(const std::shared_ptr<SlotStream>& s0,
@@ -1152,14 +1114,24 @@ private:
 
     // Steady-state I/O
 
+    bool start_bound_worker(const std::shared_ptr<SlotStream>& st) {
+        if (spawn_worker([this, st] { run_slot_stream(st); })) return true;
+        // The dialer already published this slot. Use the same retirement
+        // path as an I/O failure and let the dialer apply its retry delay.
+        st->request_close();
+        on_slot_stream_exited(st);
+        return false;
+    }
+
     void run_slot_stream(std::shared_ptr<SlotStream> st) {
         if (st->single_stream_lowat && st->io) {
             apply_single_stream_lowat(st->io->splice_write_fd());
         }
 
-        CompactThread tx_thread([this, st]() { run_slot_tx(st); });
-        run_slot_rx(st);
-
+        CompactThread tx_thread;
+        if (launch_thread(tx_thread, [this, st] { run_slot_tx(st); })) {
+            run_slot_rx(st);
+        }
         st->request_close();
         if (tx_thread.joinable()) {
             tx_thread.join();
@@ -1648,19 +1620,7 @@ private:
                     io->abort();
                     continue;
                 }
-                std::optional<PeerIpKey> peer_ip_key;
-                if (!try_acquire_pending_handshake(pfd, peer_ip_key)) {
-                    io->abort();
-                    continue;
-                }
-                if (cfg_.effective_streams == 0) {
-                    apply_single_stream_lowat(io->splice_write_fd());
-                }
-                const uint64_t watch_id =
-                    register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
-                spawn_worker([this, io = std::move(io), watch_id, peer_ip_key]() {
-                    handle_listener_candidate(io, watch_id, peer_ip_key);
-                });
+                start_listener_candidate(pfd, std::move(io));
                 continue;
             }
 
@@ -1675,40 +1635,41 @@ private:
                 continue;
             }
 
-            std::optional<PeerIpKey> peer_ip_key;
-            if (!try_acquire_pending_handshake(client_fd, peer_ip_key)) {
-                ::close(client_fd);
-                continue;
-            }
-
-            const bool lowat = (cfg_.effective_streams == 0);
-            auto io = adopt_tcp_stream(client_fd, lowat);
-            const uint64_t watch_id = register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
-
-            spawn_worker([this, io = std::move(io), watch_id, peer_ip_key]() {
-                handle_listener_candidate(io, watch_id, peer_ip_key);
-            });
+            start_listener_candidate(client_fd, {});
         }
     }
 
-    void handle_listener_candidate(const std::shared_ptr<InboundStream>& io,
-                                   uint64_t watch_id,
-                                   const std::optional<PeerIpKey>& peer_ip_key) {
-        struct PendingGuard {
-            NitrogenPeerLink* self;
-            uint64_t wid;
-            std::optional<PeerIpKey> ip_key;
-            bool active{true};
-            void release() noexcept {
-                if (active) {
-                    active = false;
-                    self->unregister_candidate_watch(wid);
-                    self->release_pending_handshake(ip_key);
+    // A callback supplies an owning stream and a borrowed fd. Direct accept
+    // supplies a raw fd that belongs to us until adopt_tcp_stream succeeds.
+    void start_listener_candidate(int fd, std::shared_ptr<InboundStream> io) {
+        try {
+            std::optional<PeerIpKey> peer;
+            if (try_acquire_pending_handshake(fd, peer)) {
+                CandidateGuard guard(candidates_, mu_, 0, peer);
+                const bool lowat = cfg_.effective_streams == 0;
+                if (!io) {
+                    io = adopt_tcp_stream(fd, lowat);
+                } else if (lowat) {
+                    apply_single_stream_lowat(io->splice_write_fd());
+                }
+                const uint64_t id = register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
+                if (id == 0) return;  // Shutdown already aborted this stream.
+                guard.set_watch(id);
+                if (spawn_worker([this, io, guard = std::move(guard)]() mutable {
+                        handle_listener_candidate(io, guard);
+                    })) {
+                    return;
                 }
             }
-            ~PendingGuard() { release(); }
-        } guard{this, watch_id, peer_ip_key};
+        } catch (const std::bad_alloc&) {
+            // Admission, stream adoption or watch insertion may allocate.
+        }
+        if (io) io->abort();
+        else ::close(fd);
+    }
 
+    void handle_listener_candidate(const std::shared_ptr<InboundStream>& io,
+                                   CandidateGuard& guard) {
         std::string err;
         auto carrier_sess = std::make_unique<CarrierSession>();
         if (!carrier_server_handshake(cfg_.carrier, *io, *carrier_sess, err)) {
@@ -2172,18 +2133,7 @@ private:
 
         const uint64_t watch_id =
             register_candidate_watch(dialed.stream, now_ns() + kHandshakeDeadlineNs);
-        struct WatchGuard {
-            NitrogenPeerLink* self;
-            uint64_t id;
-            bool active{true};
-            void release() noexcept {
-                if (active) {
-                    active = false;
-                    self->unregister_candidate_watch(id);
-                }
-            }
-            ~WatchGuard() { release(); }
-        } guard{this, watch_id};
+        CandidateGuard guard(candidates_, mu_, watch_id);
 
         auto carrier_sess = std::make_unique<CarrierSession>();
         if (!carrier_client_handshake(cfg_.carrier, *dialed.stream, *carrier_sess, err)) {
@@ -2282,9 +2232,7 @@ private:
         }
 
         guard.release();
-        spawn_worker([this, bs = std::move(bound_stream)]() mutable {
-            run_slot_stream(std::move(bs));
-        });
+        if (!start_bound_worker(bound_stream)) return false;
 
         if (state_snap.has_value()) {
             fire_state_callback(*state_snap);
@@ -2343,18 +2291,7 @@ private:
 
         const uint64_t watch_id =
             register_candidate_watch(dialed.stream, now_ns() + kHandshakeDeadlineNs);
-        struct WatchGuard {
-            NitrogenPeerLink* self;
-            uint64_t id;
-            bool active{true};
-            void release() noexcept {
-                if (active) {
-                    active = false;
-                    self->unregister_candidate_watch(id);
-                }
-            }
-            ~WatchGuard() { release(); }
-        } guard{this, watch_id};
+        CandidateGuard guard(candidates_, mu_, watch_id);
 
         auto carrier_sess = std::make_unique<CarrierSession>();
         if (!carrier_client_handshake(cfg_.carrier, *dialed.stream, *carrier_sess, err)) {
@@ -2496,9 +2433,7 @@ private:
         }
 
         guard.release();
-        spawn_worker([this, bs = std::move(bound_stream)]() mutable {
-            run_slot_stream(std::move(bs));
-        });
+        if (!start_bound_worker(bound_stream)) return false;
 
         if (state_snap.has_value()) {
             fire_state_callback(*state_snap);
@@ -2565,19 +2500,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mu_);
 
-                // Collect expired 10 s handshakes under mu_. Abort their I/O
-                // outside the lock so closing a candidate can reenter the link.
-                for (auto it = candidates_.begin(); it != candidates_.end();) {
-                    auto io = it->io.lock();
-                    if (!io) {
-                        it = candidates_.erase(it);
-                    } else if (now >= it->deadline_ns) {
-                        timed_out_candidates.push_back(std::move(io));
-                        it = candidates_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+                timed_out_candidates = candidates_.collect(now);
 
                 // OPEN_OK allows 10 s for the first data slot. Recovery of
                 // an established control stream uses fastFailoverMs instead.
@@ -2790,8 +2713,7 @@ private:
     std::mutex admission_mu_;
     mutable std::mutex mu_;
     bool stopping_{false};
-    size_t pending_handshakes_{0};
-    std::map<PeerIpKey, size_t> pending_handshakes_by_ip_;
+    CandidateRegistry candidates_;
     bool has_session_{false};
     bool negotiated_reliability_{false};
     bool ever_had_data_slot_{false};
@@ -2804,8 +2726,6 @@ private:
     int64_t opening_deadline_ns_{0};
     int64_t recovering_deadline_ns_{0};
     uint64_t next_probe_token_{0};
-    uint64_t next_candidate_id_{0};
-    std::vector<CandidateWatch> candidates_;
 
     struct DisjointSlotGroup {
         uint64_t key{0};
@@ -2861,7 +2781,7 @@ private:
     CompactThread maint_thread_;
 
     std::mutex workers_mu_;
-    std::vector<std::shared_ptr<WorkerTask>> workers_;
+    std::list<WorkerTask> workers_;
 };
 
 }  // namespace

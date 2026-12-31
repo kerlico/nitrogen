@@ -41,6 +41,8 @@ flowchart TB
     CONF --> BSSL
     CONF --> LE
     SLOT["src/slot_stream.hpp<br/>槽位队列与关闭"]
+    CAND["src/candidate_registry.hpp<br/>监听器名额与超时"]
+    SESS --> CAND
     SESS --> SLOT
     SLOT --> CAR
     SESS --> TCP
@@ -62,6 +64,7 @@ flowchart TB
 |---|---|
 | `src/module.cpp` | `kerlico::modules::nitrogen()` 注册 `validate_link` 和 `make_link`。模块先检查链路、承载层和可靠传输的 JSON 配置，再打开密钥文件。 |
 | `src/carrier_config.cpp/.hpp` | 加载 `0600` 密钥文件、解码密钥并派生 `K_root` 和链路专用的 `LowEntropyTable` |
+| `src/candidate_registry.hpp` | `CandidateRegistry` 以弱引用跟踪候选流，超时为 `10 s`。监听器接纳连接时即由 `CandidateGuard` 持有名额，再将其移交工作线程。启动失败、建连失败或移交槽位时均归还名额。链路在 `mu_` 保护下收集超时的流，解锁后中止其 I/O。 |
 | `src/slot_stream.hpp` | 每个 `SlotStream` 独占其承载连接和发送队列。写线程在 I/O 前释放 `tx_mu`。替换连接时，只有当前控制槽位能推进链路的 BGP 发送偏移。 |
 | `src/tcp_stream.cpp/.hpp` | 直连 TCP 套接字、监听设置、连接取消、映射型 IPv4 地址规范化和 `allowFrom` 检查 |
 | `src/packet.hpp` | 会话记录和恢复记录共用的大端序字段读写、IP 报文长度精确检查 |
@@ -70,6 +73,8 @@ flowchart TB
 | `src/carrier.hpp/.cpp` | 处理过滤过的 12 字节可打印 ASCII 前导和每条连接独立的握手编解码。1-RTT 临时 X25519 前向保密握手（`M1 -> M2`）带 `36..99` B 已认证的可打印 ASCII 后缀（可选 `\r\n` 结尾）和初始 TCP 分段写入。还负责三期各 `4,096` 项的单调时钟 `nonce_i` 防重放缓存、随机时限内静默读取探测、ChaCha20 的 24 位报头掩码流、`16,436` B 多记录批量 AEAD（`AES-256-GCM` / `ChaCha20-Poly1305`），并在接收失败后持续拒收 |
 | `src/session.hpp/.cpp` | `NitrogenPeerLink` 和 `BgpByteChannel` 执行 TCP 与 P2P 的 `allowFrom` 访问控制（支持双栈 `::ffff:a.b.c.d` 匹配），限制每个 IP 的待处理握手数，管理槽位接入与切换、按额度控制的 `64 KiB` / `256 KiB` BGP 环、最多 `32` 条记录的合并发送、按拥塞程度和承载路径调度、队列迁移、缓冲积压时的存活检测及密钥使用上限 |
 | `src/reliability.hpp/.cpp` | 按高低半字节拆分的 SIMD `GF(2^8)` Cauchy Reed-Solomon 编解码、立即发送系统码原始分片的 `ReliabilitySender`（`adaptive` / `fec` / `duplicate`）、逐位滑动的 `65,536` 位去重位图与 `2^62` / `+65,536` 序号限制，以及按 `windowMs`（默认 `5 ms`）限制等待时间的 `ReliabilityReceiver` |
+
+监听器先分配工作线程的链表节点，再创建线程。分配或启动失败时，监听器归还名额并关闭候选流。若槽位已经发布，启动失败会按 I/O 失败流程回收该槽位。等待工作线程退出时不持有 `workers_mu_`。
 
 ## 4. 报文格式
 
@@ -234,6 +239,8 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 
 | 测试 | 覆盖范围 |
 |---|---|
+| `nitrogen_carrier_and_session` | 交替模拟内存分配失败和线程创建失败，连续 32 次后检查每条失败的流仅中止一次，下一条流能启动工作线程。 |
+| `nitrogen_carrier_and_session` | 候选流超时与移交、每个源地址及整个监听器的名额上限、无对端地址的流归还名额 |
 | `nitrogen_carrier_and_session` | 队列所有权与优先级、BGP 环形缓冲区回绕、槽位退出与队列迁移 |
 | `nitrogen_carrier_and_session` | 统计 `1.1 MiB` 的传输样本。每字节平均置位数在 `[3.15, 3.38)` 内，可打印 ASCII 占比超过 `70%`，香农熵不高于 `7.30`，所有字节值 `0x00` 至 `0xFF` 均出现。 |
 | `nitrogen_carrier_and_session` | 握手、小 ACK 和 `16 KiB` 大批次的长度对 `17` 和 `8` 取模后分布均匀。连续可打印字符至少达到 `36 B`。另检查握手分两段或三段写入的分布。 |

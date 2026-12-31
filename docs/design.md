@@ -41,6 +41,8 @@ flowchart TB
     CONF --> BSSL
     CONF --> LE
     SLOT["src/slot_stream.hpp<br/>slot queues and shutdown"]
+    CAND["src/candidate_registry.hpp<br/>listener capacity and deadlines"]
+    SESS --> CAND
     SESS --> SLOT
     SLOT --> CAR
     SESS --> TCP
@@ -62,6 +64,7 @@ flowchart TB
 |---|---|
 | `src/module.cpp` | `kerlico::modules::nitrogen()` registers `validate_link` and `make_link`. The module checks link, carrier and reliability JSON before opening any secret files. |
 | `src/carrier_config.cpp/.hpp` | Loads `0600` key files, decodes keys and derives `K_root` and the link-specific `LowEntropyTable` |
+| `src/candidate_registry.hpp` | `CandidateRegistry` tracks the `10 s` deadline with weak stream references. `CandidateGuard` owns the listener reservation from admission through worker startup and releases it on failure or slot handoff. The link collects expired streams under `mu_` and aborts them after unlocking. |
 | `src/slot_stream.hpp` | Each `SlotStream` owns its carrier and transmit queues. The writer releases `tx_mu` before I/O. On replacement, only the current control slot can advance the link’s BGP cursor. |
 | `src/tcp_stream.cpp/.hpp` | Direct TCP sockets, listener setup, connection cancellation, mapped IPv4 normalization and `allowFrom` checks |
 | `src/packet.hpp` | Shared big-endian field access and exact IP length checks for session and recovery records |
@@ -70,6 +73,8 @@ flowchart TB
 | `src/carrier.hpp/.cpp` | Sanitized 12-byte printable-ASCII preamble + per-connection handshake codec, 1-RTT ephemeral-X25519 PFS handshake (`M1 -> M2`) with authenticated `36..99` B full-printable-ASCII suffixes (optional `\r\n` trailer) and initial TCP write segmentation, three-epoch `4,096`-slot monotonic `nonce_i` replay cache, unified randomized zero-response probe drain, ChaCha20 24-bit header mask stream, `16,436` B multi-record batch AEAD (`AES-256-GCM` / `ChaCha20-Poly1305`), sticky fail-closed RX state |
 | `src/session.hpp/.cpp` | `NitrogenPeerLink`, `BgpByteChannel`, TCP and P2P `allowFrom` ACL enforcement (with dual-stack `::ffff:a.b.c.d` matching), per-IP pending handshake caps, slot admission/cutover, `64 KiB` / `256 KiB` credit-tracked BGP rings, `32`-record TX coalescing, congestion-aware carrier-diverse scheduler, queue rescue, and bufferbloat-safe liveness and key-budget maintenance |
 | `src/reliability.hpp/.cpp` | Split-nibble SIMD `GF(2^8)` Cauchy Reed-Solomon codec, zero-hold systematic `ReliabilitySender` (`adaptive` / `fec` / `duplicate`), `65,536`-bit per-step sliding bitmap deduplicator with `2^62` / `+65,536` sequence jump bounds, and bounded `windowMs` (`5 ms`) `ReliabilityReceiver` |
+
+The listener allocates the worker list entry before starting the thread. If allocation or thread creation fails, the listener releases the reservation and closes the candidate. A failed launch for a published slot retires that slot through the I/O failure path. Workers join outside `workers_mu_`.
 
 ## 4. Wire format
 
@@ -234,6 +239,8 @@ Every TCP stream performs a fresh ephemeral X25519 exchange (`ee`) mixed into `H
 
 | Test | Covers |
 |---|---|
+| `nitrogen_carrier_and_session` | After 32 consecutive allocation and thread creation failures, the listener aborts each failed stream exactly once and starts the next worker. |
+| `nitrogen_carrier_and_session` | Candidate expiry and handoff, per-address and listener limits, release of reservations for streams without peer addresses |
 | `nitrogen_carrier_and_session` | Queue ownership and priority, BGP ring wraparound, slot retirement and queue rescue |
 | `nitrogen_carrier_and_session` | Wire statistics over `1.1 MiB` of samples. The mean popcount falls in `[3.15, 3.38)`, printable ASCII exceeds `70%`, Shannon entropy is at most `7.30` and every byte value from `0x00` to `0xFF` occurs. |
 | `nitrogen_carrier_and_session` | Uniform length residues modulo `17` and `8` for handshakes, small ACKs and `16 KiB` batches. Printable runs reach at least `36 B`. The test checks the distribution of two- and three-part handshake writes. |

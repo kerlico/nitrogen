@@ -1,4 +1,5 @@
 #include "carrier.hpp"
+#include "candidate_registry.hpp"
 #include "kerlico/module/module.hpp"
 #include "low_entropy.hpp"
 #include "session.hpp"
@@ -30,9 +31,25 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+namespace kerlico::nitrogen {
+
+static std::atomic<size_t> failed_starts_remaining{0};
+
+void before_worker_start() {
+    auto left = failed_starts_remaining.load();
+    while (left > 0) {
+        if (!failed_starts_remaining.compare_exchange_weak(left, left - 1)) continue;
+        if (left % 2 == 0) throw std::bad_alloc();
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+}
+
+}  // namespace kerlico::nitrogen
 
 namespace kerlico::modules {
 const ProtocolModule& nitrogen();
@@ -1227,6 +1244,114 @@ void test_replay_cache_psk_alphabet_and_carrier_hardening() {
     }
 }
 
+void test_listener_worker_recovery() {
+    struct Stream final : InboundStream {
+        std::atomic<unsigned> reads{0};
+        std::atomic<unsigned> aborts{0};
+        size_t read(uint8_t*, size_t) override { ++reads; return 0; }
+        size_t write(const uint8_t*, size_t) override { return 0; }
+        void abort() override { ++aborts; }
+    };
+
+    // Exhaust an entire listener's worth of launches. Leaking even one
+    // reservation per failure would prevent the next worker from reading.
+    std::vector<std::shared_ptr<Stream>> streams(kMaxPendingHandshakes + 1);
+    for (auto& stream : streams) stream = std::make_shared<Stream>();
+    std::array<uint8_t, 32> psk{};
+    assert(RAND_bytes(psk.data(), psk.size()) == 1);
+    TempSecretFile file(encode_base64_32(psk) + "\n");
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool cancelled = false;
+    size_t next = 0;
+    LinkSpec spec;
+    spec.mode = LinkMode::Listen;
+    spec.name = "listener-recovery";
+    spec.p2p_enabled = true;
+    spec.protocol = "nitrogen";
+    spec.settings = {{"linkId", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"pskFile", file.path}};
+    spec.accept = [&](std::string&) -> std::shared_ptr<InboundStream> {
+        if (next < streams.size()) return streams[next++];
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return cancelled; });
+        return {};
+    };
+    spec.cancel_io = [&] {
+        std::lock_guard lock(mutex);
+        cancelled = true;
+        cv.notify_one();
+    };
+
+    Stats stats;
+    std::string error;
+    failed_starts_remaining = kMaxPendingHandshakes;
+    auto link = create_nitrogen_peer_link(spec, stats, error);
+    assert(link);
+    assert(wait_until([&] { return streams.back()->aborts.load() > 0; }));
+    link->stop();
+    assert(failed_starts_remaining == 0 && streams.back()->reads > 0);
+    for (size_t i = 0; i < kMaxPendingHandshakes; ++i) {
+        assert(streams[i]->aborts == 1 && streams[i]->reads == 0);
+    }
+}
+
+void test_candidate_lifetime() {
+    struct Stream final : InboundStream {
+        size_t read(uint8_t*, size_t) override { return 0; }
+        size_t write(const uint8_t*, size_t) override { return 0; }
+        void abort() override { ++aborts; }
+        unsigned aborts{0};
+    };
+
+    CandidateRegistry candidates;
+    std::mutex mutex;
+    auto slow = std::make_shared<Stream>();
+    auto promoted = std::make_shared<Stream>();
+    auto dialed = std::make_shared<Stream>();
+    const PeerIpKey peer{4, 127, 0, 0, 1};
+    assert(candidates.reserve_listener(peer));
+    CandidateGuard listener(candidates, mutex, candidates.watch(slow, 100), peer);
+    CandidateGuard dialer(candidates, mutex, candidates.watch(dialed, 200));
+    {
+        assert(candidates.reserve_listener(peer));
+        CandidateGuard accepted(candidates, mutex, candidates.watch(promoted, 100), peer);
+        accepted.release();
+        accepted.release();
+    }
+    // Expired storage is discarded. Promotion removes a live stream from
+    // the timeout list without affecting its new owner.
+    candidates.watch(std::make_shared<Stream>(), 99);
+    assert(candidates.collect(99).empty());
+    auto expired = candidates.collect(100);
+    assert(expired.size() == 1 && expired.front() == slow);
+    expired.front()->abort();
+    assert(candidates.collect(100).empty());
+    auto stopping = candidates.collect(std::nullopt);
+    assert(stopping.size() == 1 && stopping.front() == dialed);
+    assert(!promoted->aborts && slow->aborts == 1);
+
+    // Collection does not release the worker's reservation. A dialer
+    // returning after shutdown cannot consume a listener's slot.
+    dialer.release();
+    std::vector<std::unique_ptr<CandidateGuard>> pending;
+    for (size_t i = 1; i < kMaxPendingHandshakesPerIp; ++i) {
+        assert(candidates.reserve_listener(peer));
+        pending.push_back(std::make_unique<CandidateGuard>(candidates, mutex, 0, peer));
+    }
+    assert(!candidates.reserve_listener(peer));
+    listener.release();
+    assert(candidates.reserve_listener(peer));
+    pending.push_back(std::make_unique<CandidateGuard>(candidates, mutex, 0, peer));
+    for (size_t i = pending.size(); i < kMaxPendingHandshakes; ++i) {
+        assert(candidates.reserve_listener(std::nullopt));
+        pending.push_back(std::make_unique<CandidateGuard>(candidates, mutex, 0, std::nullopt));
+    }
+    assert(!candidates.reserve_listener(std::nullopt));
+    pending.clear();
+    assert(candidates.reserve_listener(peer));
+    CandidateGuard last(candidates, mutex, 0, peer);
+}
+
 void test_slot_queue_lifetime() {
     SlotStream slot;
     std::atomic<bool> stopped{false};
@@ -1280,6 +1405,8 @@ void test_slot_queue_lifetime() {
 
 int main() {
     const size_t baseline_fds = count_open_fds();
+    test_listener_worker_recovery();
+    test_candidate_lifetime();
     test_slot_queue_lifetime();
     test_low_entropy_statistics_and_length_diversity();
     test_active_probe_silence_replay_and_short_writes();
