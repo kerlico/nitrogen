@@ -38,6 +38,7 @@ constexpr int64_t kOpeningDeadlineNs = 10LL * kSecToNs;
 constexpr size_t kMaxSlotIpQueuePackets = 1024;
 constexpr size_t kMaxSlotIpQueueBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxControlQueueFrames = 512;
+constexpr size_t kReservedBgpAckControlFrames = 64;
 constexpr size_t kMaxTxCoalesceRecords = 32;
 constexpr int64_t kSlotWriteCongestedNs = 2LL * kMsToNs;
 constexpr size_t kSlotQueueCongestedBytes = 64 * 1024;
@@ -388,6 +389,8 @@ int bind_and_listen_tcp(const std::string& listen_ip, uint16_t port, std::string
     return fd;
 }
 
+}  // namespace
+
 bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
     if (text.empty()) return false;
     const auto slash = text.find('/');
@@ -421,6 +424,16 @@ bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
         if (pfx > max_bits) return false;
     }
 
+    // Normalize IPv4-mapped IPv6 rules (`::ffff:a.b.c.d` with prefix in `96..128`)
+    // to canonical IPv4 so they match both native IPv4 and dual-stack `::ffff:` peers.
+    static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    if (fam == 6 && pfx >= 96 && std::memcmp(raw_bytes, kV4MappedPrefix, 12) == 0) {
+        fam = 4;
+        pfx -= 96;
+        std::memmove(raw_bytes, raw_bytes + 12, 4);
+        std::memset(raw_bytes + 4, 0, 12);
+    }
+
     out = AllowCidrRule{};
     out.family = fam;
     out.prefix = static_cast<uint8_t>(pfx);
@@ -439,36 +452,48 @@ bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
     return true;
 }
 
-bool peer_socket_matches_allow_from(int fd,
-                                    const std::vector<AllowCidrRule>& allow_list) noexcept {
-    if (allow_list.empty()) return true;
+namespace {
+
+using PeerIpKey = std::array<uint8_t, 17>;
+
+bool extract_peer_ip_key(int fd, PeerIpKey& out_key) noexcept {
+    if (fd < 0) return false;
     sockaddr_storage ss{};
     socklen_t slen = sizeof(ss);
     if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) != 0) {
         return false;
     }
-    uint8_t peer_fam = 0;
-    uint8_t peer_bytes[16]{};
+    out_key.fill(0);
     if (ss.ss_family == AF_INET) {
-        peer_fam = 4;
-        std::memcpy(peer_bytes, &reinterpret_cast<const sockaddr_in*>(&ss)->sin_addr, 4);
-    } else if (ss.ss_family == AF_INET6) {
+        out_key[0] = 4;
+        std::memcpy(out_key.data() + 1, &reinterpret_cast<const sockaddr_in*>(&ss)->sin_addr, 4);
+        return true;
+    }
+    if (ss.ss_family == AF_INET6) {
         const uint8_t* b = reinterpret_cast<const uint8_t*>(
             &reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_addr);
         static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
         if (std::memcmp(b, kV4MappedPrefix, 12) == 0) {
-            peer_fam = 4;
-            std::memcpy(peer_bytes, b + 12, 4);
+            out_key[0] = 4;
+            std::memcpy(out_key.data() + 1, b + 12, 4);
         } else {
-            peer_fam = 6;
-            std::memcpy(peer_bytes, b, 16);
+            out_key[0] = 6;
+            std::memcpy(out_key.data() + 1, b, 16);
         }
-    } else {
+        return true;
+    }
+    return false;
+}
+
+bool peer_socket_matches_allow_from(int fd,
+                                    const std::vector<AllowCidrRule>& allow_list) noexcept {
+    if (allow_list.empty()) return true;
+    PeerIpKey key{};
+    if (!extract_peer_ip_key(fd, key)) {
         return false;
     }
-
     for (const auto& rule : allow_list) {
-        if (rule.matches(peer_fam, peer_bytes)) return true;
+        if (rule.matches(key[0], key.data() + 1)) return true;
     }
     return false;
 }
@@ -762,6 +787,8 @@ struct CandidateWatch {
 struct SlotStream {
     uint8_t slot{0};
     uint64_t generation{0};
+    uint64_t rel_epoch{0};
+    bool single_stream_lowat{false};
     CarrierSharing sharing{CarrierSharing::Unknown};
     std::string endpoint_name;
     std::shared_ptr<InboundStream> io;
@@ -780,8 +807,12 @@ struct SlotStream {
     bool idle_cadence_active{false};
     bool probe_in_flight{false};
     uint64_t pending_probe_token{0};
+    int64_t pending_probe_queued_ns{0};
+    int64_t pending_probe_wire_start_ns{0};
     int64_t pending_probe_sent_ns{0};
     int64_t pending_probe_deadline_ns{0};
+    int64_t pending_probe_rx_baseline_ns{0};
+    uint64_t pending_probe_tx_baseline{0};
     uint32_t srtt_us{0};
     bool replace_sent{false};
 
@@ -819,7 +850,12 @@ struct SlotStream {
     }
 
     void request_close() noexcept {
-        if (!closed.exchange(true, std::memory_order_acq_rel)) {
+        bool was_open = false;
+        {
+            std::lock_guard<std::mutex> lock(tx_mu);
+            was_open = !closed.exchange(true, std::memory_order_acq_rel);
+        }
+        if (was_open) {
             if (io) io->abort();
             tx_cv.notify_all();
         }
@@ -828,7 +864,23 @@ struct SlotStream {
     bool enqueue_control(uint8_t kind, std::span<const uint8_t> body) {
         std::lock_guard<std::mutex> lock(tx_mu);
         if (closed.load(std::memory_order_relaxed)) return false;
-        if (ctrl_queue.size() >= kMaxControlQueueFrames) return false;
+        if (kind == kRecordBgpAck && body.size() == 8) {
+            const uint64_t new_ack = read_be64(body.data());
+            for (auto& existing : ctrl_queue) {
+                if (existing.kind == kRecordBgpAck && existing.body.size() == 8) {
+                    if (new_ack > read_be64(existing.body.data())) {
+                        write_be64(existing.body.data(), new_ack);
+                    }
+                    tx_cv.notify_one();
+                    return true;
+                }
+            }
+            if (ctrl_queue.size() >= kMaxControlQueueFrames + kReservedBgpAckControlFrames) {
+                return false;
+            }
+        } else if (ctrl_queue.size() >= kMaxControlQueueFrames) {
+            return false;
+        }
         QueuedControlFrame f;
         f.kind = kind;
         f.body.assign(body.begin(), body.end());
@@ -903,6 +955,7 @@ public:
         (void)RAND_bytes(reinterpret_cast<uint8_t*>(keys), sizeof(keys));
         hash_k0_ = keys[0];
         hash_k1_ = keys[1];
+        OPENSSL_cleanse(keys, sizeof(keys));
         bgp_tx_ring_.resize(kBgpTxRingCapacity, 0);
         bgp_rx_ring_.resize(kBgpRxQueueCapacity, 0);
 
@@ -968,17 +1021,19 @@ public:
         if (stopped_.load(std::memory_order_acquire)) return false;
 
         bool use_rel_tx = false;
+        uint64_t cur_rel_epoch = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (!has_session_ || !metrics_.data_ready) return false;
             if (validate_ip_packet(ip_packet, negotiated_mtu_) == 0) return false;
             use_rel_tx = negotiated_reliability_ && cfg_.reliability.enabled;
+            cur_rel_epoch = active_rel_epoch_;
         }
 
         if (use_rel_tx && rel_sender_) {
             const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
             const uint32_t sig32 = static_cast<uint32_t>(sig ^ (sig >> 32)) | 1u;
-            return rel_sender_->send_packet(ip_packet, sig32);
+            return rel_sender_->send_packet(ip_packet, sig32, cur_rel_epoch);
         }
 
         const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
@@ -1029,6 +1084,7 @@ public:
         std::vector<std::shared_ptr<InboundStream>> pending_ios;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
             for (auto& s : slots_) {
                 if (s) {
                     active_streams.push_back(s);
@@ -1042,6 +1098,7 @@ public:
             }
             candidates_.clear();
             has_session_ = false;
+            negotiated_count_ = 0;
             session_open_.store(false, std::memory_order_release);
             metrics_.state = LinkHealthState::Down;
             metrics_.control_up = false;
@@ -1057,7 +1114,13 @@ public:
             io->abort();
         }
 
+        {
+            std::lock_guard<std::mutex> dlock(dialer_wait_mu_);
+        }
         dialer_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> mlock(maint_wait_mu_);
+        }
         maint_cv_.notify_all();
 
         if (acceptor_thread_.joinable() && !acceptor_thread_.is_current_thread()) {
@@ -1083,9 +1146,13 @@ public:
             if (!bgp_rx_ring_.empty()) {
                 OPENSSL_cleanse(bgp_rx_ring_.data(), bgp_rx_ring_.size());
             }
-            tx_base_ = tx_next_ = tx_sent_ = 0;
+            tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
             rx_next_ = rx_read_offset_ = last_acked_rx_ = 0;
+            pending_handshakes_ = 0;
+            pending_handshakes_by_ip_.clear();
         }
+        OPENSSL_cleanse(&hash_k0_, sizeof(hash_k0_));
+        OPENSSL_cleanse(&hash_k1_, sizeof(hash_k1_));
 
         if (listener_fd_ >= 0) {
             ::close(listener_fd_);
@@ -1104,9 +1171,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (!session_open_.load(std::memory_order_relaxed)) return 0;
-            const size_t in_flight = static_cast<size_t>(tx_next_ - tx_base_);
+            const uint64_t credit_anchor = std::min(tx_base_, tx_acked_);
+            const uint64_t in_flight = tx_next_ - credit_anchor;
             if (in_flight >= kBgpTxRingCapacity) return 0;
-            accepted = std::min(bytes.size(), kBgpTxRingCapacity - in_flight);
+            accepted =
+                std::min(bytes.size(), static_cast<size_t>(kBgpTxRingCapacity - in_flight));
             for (size_t i = 0; i < accepted; ++i) {
                 bgp_tx_ring_[(tx_next_ + i) & (kBgpTxRingCapacity - 1)] = bytes[i];
             }
@@ -1122,9 +1191,6 @@ public:
     size_t try_read(std::span<uint8_t> out) override {
         if (out.empty()) return 0;
 
-        std::shared_ptr<SlotStream> s0;
-        bool emit_window_ack = false;
-        uint64_t ack_val = 0;
         size_t drained = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -1137,23 +1203,7 @@ public:
                 bgp_rx_ring_[idx] = 0;
             }
             rx_read_offset_ += drained;
-
-            const uint64_t max_advertised =
-                rx_read_offset_ + (kBgpRxQueueCapacity - kBgpTxRingCapacity);
-            const uint64_t target_ack = std::min(rx_next_, max_advertised);
-            if (target_ack > last_acked_rx_ && slots_[0] &&
-                !slots_[0]->closed.load(std::memory_order_relaxed)) {
-                last_acked_rx_ = target_ack;
-                ack_val = target_ack;
-                emit_window_ack = true;
-                s0 = slots_[0];
-            }
-        }
-
-        if (emit_window_ack && s0) {
-            uint8_t body[8];
-            write_be64(body, ack_val);
-            (void)s0->enqueue_control(kRecordBgpAck, body);
+            maybe_enqueue_bgp_ack_locked(slots_[0], /*force_current=*/false);
         }
         return drained;
     }
@@ -1284,18 +1334,87 @@ private:
 
     uint64_t register_candidate_watch(const std::shared_ptr<InboundStream>& io,
                                       int64_t deadline_ns) {
-        std::lock_guard<std::mutex> lock(mu_);
-        const uint64_t id = ++next_candidate_id_;
-        candidates_.push_back(CandidateWatch{id, io, deadline_ns});
+        bool abort_now = false;
+        uint64_t id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_ || stopped_.load(std::memory_order_acquire)) {
+                abort_now = true;
+            } else {
+                id = ++next_candidate_id_;
+                candidates_.push_back(CandidateWatch{id, io, deadline_ns});
+            }
+        }
+        if (abort_now && io) {
+            io->abort();
+        }
         return id;
     }
 
     void unregister_candidate_watch(uint64_t id) {
+        if (id == 0) return;
         std::lock_guard<std::mutex> lock(mu_);
         candidates_.erase(
             std::remove_if(candidates_.begin(), candidates_.end(),
                            [id](const CandidateWatch& w) { return w.id == id; }),
             candidates_.end());
+    }
+
+    bool try_acquire_pending_handshake(int fd, std::optional<PeerIpKey>& ip_key_out) {
+        ip_key_out.reset();
+        PeerIpKey key{};
+        const bool has_ip = extract_peer_ip_key(fd, key);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_ || stopped_.load(std::memory_order_relaxed) ||
+            pending_handshakes_ >= kMaxPendingHandshakes) {
+            return false;
+        }
+        if (has_ip) {
+            auto& cnt = pending_handshakes_by_ip_[key];
+            if (cnt >= kMaxPendingHandshakesPerIp) {
+                if (cnt == 0) pending_handshakes_by_ip_.erase(key);
+                return false;
+            }
+            ++cnt;
+            ip_key_out = key;
+        }
+        ++pending_handshakes_;
+        return true;
+    }
+
+    void release_pending_handshake(const std::optional<PeerIpKey>& ip_key) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (pending_handshakes_ > 0) {
+            --pending_handshakes_;
+        }
+        if (ip_key.has_value()) {
+            const auto it = pending_handshakes_by_ip_.find(*ip_key);
+            if (it != pending_handshakes_by_ip_.end()) {
+                if (it->second <= 1) {
+                    pending_handshakes_by_ip_.erase(it);
+                } else {
+                    --it->second;
+                }
+            }
+        }
+    }
+
+    void maybe_enqueue_bgp_ack_locked(const std::shared_ptr<SlotStream>& s0,
+                                      bool force_current = false) {
+        if (!s0 || s0->closed.load(std::memory_order_relaxed)) return;
+        const uint64_t max_adv =
+            rx_read_offset_ + (kBgpRxQueueCapacity - kBgpTxRingCapacity);
+        const uint64_t target_ack = std::min(rx_next_, max_adv);
+        if (target_ack > last_acked_rx_ || (force_current && target_ack > 0)) {
+            uint8_t ack_body[8];
+            write_be64(ack_body, target_ack);
+            if (s0->enqueue_control(kRecordBgpAck, ack_body)) {
+                if (target_ack > last_acked_rx_) {
+                    last_acked_rx_ = target_ack;
+                }
+            }
+        }
     }
 
     // ------------------------------------------- Metrics & State machine ---
@@ -1770,6 +1889,7 @@ private:
         }
         has_session_ = false;
         negotiated_reliability_ = false;
+        negotiated_count_ = 0;
         ever_had_data_slot_ = false;
         opening_deadline_ns_ = 0;
         recovering_deadline_ns_ = 0;
@@ -1787,7 +1907,7 @@ private:
         if (!bgp_rx_ring_.empty()) {
             OPENSSL_cleanse(bgp_rx_ring_.data(), bgp_rx_ring_.size());
         }
-        tx_base_ = tx_next_ = tx_sent_ = 0;
+        tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
         rx_next_ = rx_read_offset_ = last_acked_rx_ = 0;
         metrics_.data_rtt_us = 0;
         metrics_.control_rtt_us = 0;
@@ -1798,6 +1918,8 @@ private:
     std::shared_ptr<SlotStream> make_bound_slot_stream(
         uint8_t slot,
         uint64_t generation,
+        uint64_t rel_epoch,
+        bool single_stream_lowat,
         CarrierSharing sharing,
         std::string endpoint_name,
         std::shared_ptr<InboundStream> io,
@@ -1805,6 +1927,8 @@ private:
         auto st = std::make_shared<SlotStream>();
         st->slot = slot;
         st->generation = generation;
+        st->rel_epoch = rel_epoch;
+        st->single_stream_lowat = single_stream_lowat;
         st->sharing = sharing;
         st->endpoint_name = std::move(endpoint_name);
         st->io = std::move(io);
@@ -1834,11 +1958,17 @@ private:
                                  uint8_t kind,
                                  std::span<const uint8_t> body,
                                  std::string& error) {
+        bool consumed = false;
         for (;;) {
             size_t wire_bytes = 0;
-            const CarrierWriteStatus st = carrier.send_record(io, kind, body, &wire_bytes, error);
-            if (st == CarrierWriteStatus::Ok) {
+            const CarrierWriteStatus st =
+                consumed
+                    ? carrier.flush_pending_tx(io, error, &wire_bytes)
+                    : carrier.send_record(io, kind, body, &wire_bytes, error, &consumed);
+            if (wire_bytes > 0) {
                 uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+            }
+            if (st == CarrierWriteStatus::Ok && consumed) {
                 return true;
             }
             if (st == CarrierWriteStatus::Error || stopped_.load(std::memory_order_acquire)) {
@@ -1870,7 +2000,7 @@ private:
     // --------------------------------------------------- Steady-state I/O ---
 
     void run_slot_stream(std::shared_ptr<SlotStream> st) {
-        if (negotiated_count_ == 0 && st->io) {
+        if (st->single_stream_lowat && st->io) {
             apply_single_stream_lowat(st->io->splice_write_fd());
         }
 
@@ -1899,6 +2029,19 @@ private:
         std::vector<LogicalRecordView> batch_views;
         data_batch.reserve(kMaxTxCoalesceRecords);
         batch_views.reserve(kMaxTxCoalesceRecords);
+        const int64_t probe_timeout_ns = int64_t(cfg_.probe_timeout_ms) * kMsToNs;
+        uint64_t pending_ping_tok = 0;
+
+        auto stamp_ping_sent = [&](uint64_t tok) {
+            if (tok == 0) return;
+            const int64_t sent_ts = now_ns();
+            std::lock_guard<std::mutex> mlock(mu_);
+            if (st->probe_in_flight && st->pending_probe_token == tok &&
+                st->pending_probe_sent_ns == 0) {
+                st->pending_probe_sent_ns = sent_ts;
+                st->pending_probe_deadline_ns = sent_ts + probe_timeout_ns;
+            }
+        };
 
         for (;;) {
             if (stopped_.load(std::memory_order_acquire) ||
@@ -1908,9 +2051,13 @@ private:
 
             if (st->carrier && st->carrier->has_pending_tx()) {
                 CarrierWriteStatus ws = CarrierWriteStatus::Ok;
+                size_t flushed_bytes = 0;
                 {
                     ScopedWriteTracker wt(st->active_write_since_ns);
-                    ws = st->carrier->flush_pending_tx(*st->io, err);
+                    ws = st->carrier->flush_pending_tx(*st->io, err, &flushed_bytes);
+                }
+                if (flushed_bytes > 0) {
+                    uplink_bytes_counter_->fetch_add(flushed_bytes, std::memory_order_relaxed);
                 }
                 if (ws == CarrierWriteStatus::Error) {
                     st->request_close();
@@ -1926,6 +2073,10 @@ private:
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
                     continue;
+                }
+                if (pending_ping_tok != 0) {
+                    stamp_ping_sent(pending_ping_tok);
+                    pending_ping_tok = 0;
                 }
             }
 
@@ -1976,13 +2127,29 @@ private:
             }
 
             if (ctrl.has_value()) {
+                uint64_t ping_tok = 0;
+                if (ctrl->kind == kRecordPing && ctrl->body.size() == 8) {
+                    ping_tok = read_be64(ctrl->body.data());
+                    const int64_t wire_start = now_ns();
+                    std::lock_guard<std::mutex> mlock(mu_);
+                    if (st->probe_in_flight && st->pending_probe_token == ping_tok) {
+                        st->pending_probe_wire_start_ns = wire_start;
+                    }
+                }
+
                 size_t wire_bytes = 0;
+                bool consumed = false;
                 ScopedWriteTracker wt(st->active_write_since_ns);
-                const CarrierWriteStatus ws =
-                    st->carrier->send_record(*st->io, ctrl->kind, ctrl->body, &wire_bytes, err);
+                const CarrierWriteStatus ws = st->carrier->send_record(
+                    *st->io, ctrl->kind, ctrl->body, &wire_bytes, err, &consumed);
                 if (ws == CarrierWriteStatus::Error) {
                     st->request_close();
                     break;
+                }
+                if (ws == CarrierWriteStatus::Ok && ping_tok != 0) {
+                    stamp_ping_sent(ping_tok);
+                } else if (ws == CarrierWriteStatus::Again && consumed && ping_tok != 0) {
+                    pending_ping_tok = ping_tok;
                 }
                 if (ctrl->kind == kRecordBgpAck) {
                     st->payload_tx_records.fetch_add(1, std::memory_order_relaxed);
@@ -2019,9 +2186,10 @@ private:
                 }
 
                 size_t wire_bytes = 0;
+                bool consumed = false;
                 ScopedWriteTracker wt(st->active_write_since_ns);
                 const CarrierWriteStatus ws = st->carrier->send_record(
-                    *st->io, kRecordBgpData, bgp_chunk_buf, &wire_bytes, err);
+                    *st->io, kRecordBgpData, bgp_chunk_buf, &wire_bytes, err, &consumed);
                 OPENSSL_cleanse(bgp_chunk_buf.data(), bgp_chunk_buf.size());
                 if (ws == CarrierWriteStatus::Error) {
                     st->request_close();
@@ -2045,10 +2213,11 @@ private:
                 }
 
                 size_t wire_bytes = 0;
+                size_t consumed_n = 0;
                 {
                     ScopedWriteTracker wt(st->active_write_since_ns);
-                    const CarrierWriteStatus ws =
-                        st->carrier->send_batch(*st->io, batch_views, &wire_bytes, err);
+                    const CarrierWriteStatus ws = st->carrier->send_batch(
+                        *st->io, batch_views, &wire_bytes, err, &consumed_n);
                     if (ws == CarrierWriteStatus::Error) {
                         st->request_close();
                         break;
@@ -2142,8 +2311,14 @@ private:
                 std::lock_guard<std::mutex> lock(mu_);
                 if (slots_[st->slot] != st) return true;
                 if (st->probe_in_flight && st->pending_probe_token == tok) {
+                    const int64_t ref_sent =
+                        (st->pending_probe_sent_ns > 0)
+                            ? st->pending_probe_sent_ns
+                            : ((st->pending_probe_wire_start_ns > 0)
+                                   ? st->pending_probe_wire_start_ns
+                                   : st->pending_probe_queued_ns);
                     const uint32_t sample_us = static_cast<uint32_t>(
-                        std::max<int64_t>(1, (now - st->pending_probe_sent_ns) / 1000));
+                        std::max<int64_t>(1, (now - ref_sent) / 1000));
                     st->probe_in_flight = false;
                     // Account for our own probe's PONG so idle cadence does not mistake
                     // the PONG reply for fresh inbound user traffic.
@@ -2177,8 +2352,6 @@ private:
 
                 bool accepted = false;
                 bool retired = false;
-                bool send_ack = false;
-                uint64_t ack_val = 0;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (slots_[0] != st) {
@@ -2194,26 +2367,13 @@ private:
                             }
                             rx_next_ += nbytes;
                             accepted = true;
-
-                            const uint64_t max_adv =
-                                rx_read_offset_ + (kBgpRxQueueCapacity - kBgpTxRingCapacity);
-                            const uint64_t target_ack = std::min(rx_next_, max_adv);
-                            if (target_ack > last_acked_rx_) {
-                                last_acked_rx_ = target_ack;
-                                ack_val = target_ack;
-                                send_ack = true;
-                            }
+                            maybe_enqueue_bgp_ack_locked(st, /*force_current=*/false);
                         }
                     }
                 }
                 if (retired) return false;
                 if (!accepted) return false;
 
-                if (send_ack) {
-                    uint8_t ack_body[8];
-                    write_be64(ack_body, ack_val);
-                    (void)st->enqueue_control(kRecordBgpAck, ack_body);
-                }
                 fire_bgp_event();
                 return true;
             }
@@ -2225,14 +2385,17 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (slots_[0] != st) return false;
-                    // Reject acknowledgements outside `[tx_base_, tx_sent_]`.
-                    if (ack_off >= tx_base_ && ack_off <= tx_sent_) {
+                    // Reject acknowledgements outside `[tx_acked_, tx_sent_]`.
+                    if (ack_off >= tx_acked_ && ack_off <= tx_sent_) {
                         valid = true;
                         if (ack_off > tx_base_) {
                             for (uint64_t p = tx_base_; p < ack_off; ++p) {
                                 bgp_tx_ring_[p & (kBgpTxRingCapacity - 1)] = 0;
                             }
                             tx_base_ = ack_off;
+                        }
+                        if (ack_off > tx_acked_) {
+                            tx_acked_ = ack_off;
                             freed_space = true;
                         }
                     }
@@ -2266,19 +2429,22 @@ private:
                 uint16_t cur_mtu = 0;
                 bool allowed_slot = false;
                 bool rel_active = false;
+                uint64_t slot_rel_epoch = 0;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (!has_session_) return false;
-                    if (slots_[st->slot] != st) return false;
+                    if (slots_[st->slot] != st || st->rel_epoch != active_rel_epoch_) return false;
                     rel_active = negotiated_reliability_;
                     cur_mtu = negotiated_mtu_;
+                    slot_rel_epoch = st->rel_epoch;
                     allowed_slot = (negotiated_count_ == 0)
                                        ? (st->slot == 0)
                                        : (st->slot >= 1 && st->slot <= negotiated_count_);
                 }
                 if (!rel_active || !allowed_slot || !rel_receiver_) return false;
-                return (kind == kRecordRelData) ? rel_receiver_->on_rel_data(body, cur_mtu)
-                                                : rel_receiver_->on_rel_parity(body, cur_mtu);
+                return (kind == kRecordRelData)
+                           ? rel_receiver_->on_rel_data(body, cur_mtu, slot_rel_epoch)
+                           : rel_receiver_->on_rel_parity(body, cur_mtu, slot_rel_epoch);
             }
             default:
                 // Repeated OPEN/ATTACH or unknown record kind after binding terminates stream.
@@ -2380,18 +2546,28 @@ private:
                     if (stopped_.load(std::memory_order_acquire)) break;
                     continue;
                 }
-                if (pending_handshakes_.load(std::memory_order_relaxed) >= kMaxPendingHandshakes) {
+                const int pfd = io->splice_read_fd();
+                if (!cfg_.allow_from_cidrs.empty() &&
+                    (pfd < 0 || !peer_socket_matches_allow_from(pfd, cfg_.allow_from_cidrs))) {
+                    if (pfd >= 0) {
+                        linger lg{1, 0};
+                        (void)::setsockopt(pfd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                    }
                     io->abort();
                     continue;
                 }
-                pending_handshakes_.fetch_add(1, std::memory_order_acq_rel);
+                std::optional<PeerIpKey> peer_ip_key;
+                if (!try_acquire_pending_handshake(pfd, peer_ip_key)) {
+                    io->abort();
+                    continue;
+                }
                 if (cfg_.effective_streams == 0) {
                     apply_single_stream_lowat(io->splice_write_fd());
                 }
                 const uint64_t watch_id =
                     register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
-                spawn_worker([this, io = std::move(io), watch_id]() {
-                    handle_listener_candidate(io, watch_id);
+                spawn_worker([this, io = std::move(io), watch_id, peer_ip_key]() {
+                    handle_listener_candidate(io, watch_id, peer_ip_key);
                 });
                 continue;
             }
@@ -2407,36 +2583,39 @@ private:
                 continue;
             }
 
-            if (pending_handshakes_.load(std::memory_order_relaxed) >= kMaxPendingHandshakes) {
+            std::optional<PeerIpKey> peer_ip_key;
+            if (!try_acquire_pending_handshake(client_fd, peer_ip_key)) {
                 ::close(client_fd);
                 continue;
             }
-            pending_handshakes_.fetch_add(1, std::memory_order_acq_rel);
 
             const bool lowat = (cfg_.effective_streams == 0);
             auto io = std::make_shared<NitrogenSocketStream>(client_fd, lowat);
             const uint64_t watch_id = register_candidate_watch(io, now_ns() + kHandshakeDeadlineNs);
 
-            spawn_worker([this, io = std::move(io), watch_id]() {
-                handle_listener_candidate(io, watch_id);
+            spawn_worker([this, io = std::move(io), watch_id, peer_ip_key]() {
+                handle_listener_candidate(io, watch_id, peer_ip_key);
             });
         }
     }
 
-    void handle_listener_candidate(const std::shared_ptr<InboundStream>& io, uint64_t watch_id) {
+    void handle_listener_candidate(const std::shared_ptr<InboundStream>& io,
+                                   uint64_t watch_id,
+                                   const std::optional<PeerIpKey>& peer_ip_key) {
         struct PendingGuard {
             NitrogenPeerLink* self;
             uint64_t wid;
+            std::optional<PeerIpKey> ip_key;
             bool active{true};
             void release() noexcept {
                 if (active) {
                     active = false;
                     self->unregister_candidate_watch(wid);
-                    self->pending_handshakes_.fetch_sub(1, std::memory_order_acq_rel);
+                    self->release_pending_handshake(ip_key);
                 }
             }
             ~PendingGuard() { release(); }
-        } guard{this, watch_id};
+        } guard{this, watch_id, peer_ip_key};
 
         std::string err;
         auto carrier_sess = std::make_unique<CarrierSession>();
@@ -2511,17 +2690,40 @@ private:
                 }
 
                 const bool rel_negotiated = (ack_flags & kOpenFlagReliabilityV1) != 0;
-                if (rel_sender_) rel_sender_->reset_session();
-                if (rel_receiver_) rel_receiver_->reset_session(neg_mtu);
-
-                bound_stream = make_bound_slot_stream(0, 0, CarrierSharing::Dedicated,
-                                                      std::string(), io,
-                                                      std::move(carrier_sess));
+                uint64_t new_rel_epoch = 0;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
+                    if (stopping_ || stopped_.load(std::memory_order_relaxed) ||
+                        (has_session_ && slots_[0] != nullptr &&
+                         !slots_[0]->closed.load(std::memory_order_relaxed))) {
+                        io->abort();
+                        return;
+                    }
                     if (has_session_) {
-                        // Peer restarted while we were in `Recovering`: discard old session first.
+                        // Peer restarted while we were in `Recovering`: tear down old session
+                        // slots BEFORE resetting the reliability engine so old slot readers
+                        // cannot inject high-`seq` packets into the freshly reset receiver.
                         tear_down_session_locked(to_retire, state_snap);
+                    }
+                    new_rel_epoch = ++active_rel_epoch_;
+                }
+                for (auto& old_s : to_retire) {
+                    old_s->request_close();
+                }
+                to_retire.clear();
+
+                if (rel_sender_) rel_sender_->reset_session(new_rel_epoch);
+                if (rel_receiver_) rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
+
+                bound_stream =
+                    make_bound_slot_stream(0, 0, new_rel_epoch, /*single_stream_lowat=*/(neg_count == 0),
+                                           CarrierSharing::Dedicated, std::string(), io,
+                                           std::move(carrier_sess));
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (stopping_ || stopped_.load(std::memory_order_relaxed)) {
+                        io->abort();
+                        return;
                     }
                     has_session_ = true;
                     negotiated_reliability_ = rel_negotiated;
@@ -2537,7 +2739,7 @@ private:
                     slot_had_bound_[0] = true;
                     slots_[0] = bound_stream;
 
-                    tx_base_ = tx_next_ = tx_sent_ = 0;
+                    tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
                     rx_next_ = rx_read_offset_ = last_acked_rx_ = 0;
                     session_epoch_.fetch_add(1, std::memory_order_acq_rel);
                     session_open_.store(true, std::memory_order_release);
@@ -2560,10 +2762,12 @@ private:
                 }
 
                 uint64_t local_rx_snapshot = 0;
+                uint64_t cur_rel_epoch = 0;
+                bool single_lowat = false;
                 bool impossible_offset = false;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    if (!has_session_ ||
+                    if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
                         CRYPTO_memcmp(req_sid, active_sid_.data(), 16) != 0) {
                         io->abort();
                         return;
@@ -2576,22 +2780,22 @@ private:
                         io->abort();
                         return;
                     }
+                    cur_rel_epoch = active_rel_epoch_;
+                    single_lowat = (negotiated_count_ == 0);
 
                     if (slot == 0) {
                         // Fence old slot 0 before validating and snapshotting offsets.
                         if (slots_[0]) {
                             to_retire.push_back(std::move(slots_[0]));
                         }
-                        if (peer_rx_next < tx_base_ || peer_rx_next > tx_next_) {
+                        if (peer_rx_next < tx_base_ || peer_rx_next < tx_acked_ ||
+                            peer_rx_next > tx_next_) {
                             impossible_offset = true;
                             tear_down_session_locked(to_retire, state_snap);
                             fire_bgp = true;
                         } else {
                             for (uint64_t p = tx_base_; p < peer_rx_next; ++p) {
                                 bgp_tx_ring_[p & (kBgpTxRingCapacity - 1)] = 0;
-                            }
-                            if (peer_rx_next > tx_base_) {
-                                fire_bgp = true;
                             }
                             tx_base_ = peer_rx_next;
                             tx_sent_ = peer_rx_next;
@@ -2641,12 +2845,12 @@ private:
                     return;
                 }
 
-                bound_stream = make_bound_slot_stream(slot, gen, CarrierSharing::Dedicated,
-                                                      std::string(), io,
+                bound_stream = make_bound_slot_stream(slot, gen, cur_rel_epoch, single_lowat,
+                                                      CarrierSharing::Dedicated, std::string(), io,
                                                       std::move(carrier_sess));
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    if (!has_session_ ||
+                    if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
                         CRYPTO_memcmp(req_sid, active_sid_.data(), 16) != 0) {
                         io->abort();
                         return;
@@ -2664,6 +2868,7 @@ private:
                     }
                     if (slot == 0) {
                         recovering_deadline_ns_ = 0;
+                        maybe_enqueue_bgp_ack_locked(bound_stream, /*force_current=*/true);
                         if (tx_sent_ < tx_next_) {
                             bound_stream->notify_bgp_tx();
                         }
@@ -2929,15 +3134,34 @@ private:
 
         const bool rel_negotiated =
             cfg_.reliability.enabled && ((ack_flags & kOpenFlagReliabilityV1) != 0);
-        if (rel_sender_) rel_sender_->reset_session();
-        if (rel_receiver_) rel_receiver_->reset_session(neg_mtu);
-
-        auto bound_stream = make_bound_slot_stream(0, 0, dialed.sharing, dialed.endpoint_name,
-                                                   dialed.stream, std::move(carrier_sess));
+        uint64_t new_rel_epoch = 0;
+        std::vector<std::shared_ptr<SlotStream>> stale_to_close;
         std::optional<LinkMetrics> state_snap;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (stopped_.load(std::memory_order_relaxed)) {
+            if (stopping_ || stopped_.load(std::memory_order_relaxed)) {
+                dialed.stream->abort();
+                return false;
+            }
+            if (has_session_) {
+                tear_down_session_locked(stale_to_close, state_snap);
+            }
+            new_rel_epoch = ++active_rel_epoch_;
+        }
+        for (auto& s : stale_to_close) {
+            s->request_close();
+        }
+        stale_to_close.clear();
+
+        if (rel_sender_) rel_sender_->reset_session(new_rel_epoch);
+        if (rel_receiver_) rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
+
+        auto bound_stream = make_bound_slot_stream(
+            0, 0, new_rel_epoch, /*single_stream_lowat=*/(neg_count == 0), dialed.sharing,
+            dialed.endpoint_name, dialed.stream, std::move(carrier_sess));
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_ || stopped_.load(std::memory_order_relaxed)) {
                 dialed.stream->abort();
                 return false;
             }
@@ -2958,7 +3182,7 @@ private:
             slot_had_bound_[0] = true;
             slots_[0] = bound_stream;
 
-            tx_base_ = tx_next_ = tx_sent_ = 0;
+            tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
             rx_next_ = rx_read_offset_ = last_acked_rx_ = 0;
             session_epoch_.fetch_add(1, std::memory_order_acq_rel);
             session_open_.store(true, std::memory_order_release);
@@ -3101,7 +3325,15 @@ private:
             return false;
         }
 
-        auto bound_stream = make_bound_slot_stream(slot, gen, dialed.sharing, dialed.endpoint_name,
+        uint64_t cur_rel_epoch = 0;
+        bool single_lowat = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cur_rel_epoch = active_rel_epoch_;
+            single_lowat = (negotiated_count_ == 0);
+        }
+        auto bound_stream = make_bound_slot_stream(slot, gen, cur_rel_epoch, single_lowat,
+                                                   dialed.sharing, dialed.endpoint_name,
                                                    dialed.stream, std::move(carrier_sess));
 
         std::vector<std::shared_ptr<SlotStream>> to_retire;
@@ -3111,23 +3343,21 @@ private:
 
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (stopped_.load(std::memory_order_relaxed) || !has_session_ ||
+            if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
                 CRYPTO_memcmp(sid.data(), active_sid_.data(), 16) != 0) {
                 dialed.stream->abort();
                 return false;
             }
 
             if (slot == 0) {
-                if (peer_rx_next < tx_base_ || peer_rx_next > tx_next_) {
+                if (peer_rx_next < tx_base_ || peer_rx_next < tx_acked_ ||
+                    peer_rx_next > tx_next_) {
                     impossible_offset = true;
                     tear_down_session_locked(to_retire, state_snap);
                     fire_bgp = true;
                 } else {
                     for (uint64_t p = tx_base_; p < peer_rx_next; ++p) {
                         bgp_tx_ring_[p & (kBgpTxRingCapacity - 1)] = 0;
-                    }
-                    if (peer_rx_next > tx_base_) {
-                        fire_bgp = true;
                     }
                     tx_base_ = peer_rx_next;
                     tx_sent_ = peer_rx_next;
@@ -3139,6 +3369,8 @@ private:
             }
 
             if (!impossible_offset) {
+                bound_stream->rel_epoch = active_rel_epoch_;
+                bound_stream->single_stream_lowat = (negotiated_count_ == 0);
                 std::shared_ptr<SlotStream> prev_slot = std::move(slots_[slot]);
                 if (slot_had_bound_[slot]) {
                     slot_rebinds_.fetch_add(1, std::memory_order_relaxed);
@@ -3151,8 +3383,11 @@ private:
                     rescue_or_drop_leftover_locked(prev_slot);
                     to_retire.push_back(std::move(prev_slot));
                 }
-                if (slot == 0 && tx_sent_ < tx_next_) {
-                    bound_stream->notify_bgp_tx();
+                if (slot == 0) {
+                    maybe_enqueue_bgp_ack_locked(bound_stream, /*force_current=*/true);
+                    if (tx_sent_ < tx_next_) {
+                        bound_stream->notify_bgp_tx();
+                    }
                 }
                 update_health_state_locked(state_snap);
             }
@@ -3293,11 +3528,42 @@ private:
                             }
                         }
 
-                        // Enforce absolute response deadline on any pending Nitrogen PING.
-                        if (st->probe_in_flight && now >= st->pending_probe_deadline_ns) {
-                            slot_stalls_.fetch_add(1, std::memory_order_relaxed);
-                            streams_to_close.push_back(st);
-                            continue;
+                        // Enforce response deadline on any pending Nitrogen PING:
+                        // - Advancing authenticated RX on this slot proves liveness even under
+                        //   upload bufferbloat, refreshing the probe deadline.
+                        // - `pending_probe_deadline_ns` is stamped only once `run_slot_tx`
+                        //   actually writes the `PING` frame out onto the socket.
+                        if (st->probe_in_flight) {
+                            const int64_t cur_rx = st->last_rx_authenticated_ns();
+                            if (cur_rx > st->pending_probe_rx_baseline_ns) {
+                                st->pending_probe_rx_baseline_ns = cur_rx;
+                                if (st->pending_probe_sent_ns > 0) {
+                                    st->pending_probe_deadline_ns = now + probe_timeout_ns;
+                                } else {
+                                    st->pending_probe_queued_ns = now;
+                                }
+                            } else if (st->pending_probe_sent_ns > 0) {
+                                if (now >= st->pending_probe_deadline_ns) {
+                                    slot_stalls_.fetch_add(1, std::memory_order_relaxed);
+                                    streams_to_close.push_back(st);
+                                    continue;
+                                }
+                            } else {
+                                const uint64_t cur_tx_bytes =
+                                    uplink_bytes_counter_->load(std::memory_order_relaxed);
+                                if (cur_tx_bytes > st->pending_probe_tx_baseline) {
+                                    st->pending_probe_tx_baseline = cur_tx_bytes;
+                                    st->pending_probe_queued_ns = now;
+                                } else {
+                                    const int64_t wedged_limit_ns =
+                                        std::max<int64_t>(4 * probe_timeout_ns, 12LL * kSecToNs);
+                                    if (now - st->pending_probe_queued_ns >= wedged_limit_ns) {
+                                        slot_stalls_.fetch_add(1, std::memory_order_relaxed);
+                                        streams_to_close.push_back(st);
+                                        continue;
+                                    }
+                                }
+                            }
                         }
 
                         const bool is_data_carrier =
@@ -3374,8 +3640,13 @@ private:
                                 const uint64_t tok = ++next_probe_token_;
                                 st->probe_in_flight = true;
                                 st->pending_probe_token = tok;
-                                st->pending_probe_sent_ns = now;
-                                st->pending_probe_deadline_ns = now + probe_timeout_ns;
+                                st->pending_probe_queued_ns = now;
+                                st->pending_probe_wire_start_ns = 0;
+                                st->pending_probe_sent_ns = 0;
+                                st->pending_probe_deadline_ns = 0;
+                                st->pending_probe_rx_baseline_ns = cur_rx;
+                                st->pending_probe_tx_baseline =
+                                    uplink_bytes_counter_->load(std::memory_order_relaxed);
                                 pings_to_send.emplace_back(st, tok);
                             }
                         }
@@ -3423,13 +3694,16 @@ private:
     int listener_fd_{-1};
     std::atomic<bool> stopped_{false};
     std::atomic<bool> telemetry_enabled_{false};
-    std::atomic<size_t> pending_handshakes_{0};
 
     std::mutex admission_mu_;
     mutable std::mutex mu_;
+    bool stopping_{false};
+    size_t pending_handshakes_{0};
+    std::map<PeerIpKey, size_t> pending_handshakes_by_ip_;
     bool has_session_{false};
     bool negotiated_reliability_{false};
     bool ever_had_data_slot_{false};
+    uint64_t active_rel_epoch_{0};
     std::array<uint8_t, 16> active_sid_{};
     std::string pinned_endpoint_;
     std::map<std::string, int64_t> endpoint_cooldown_until_ns_;
@@ -3458,6 +3732,7 @@ private:
     // 64 KiB continuous BGP control rings (`slot = 0`).
     std::vector<uint8_t> bgp_tx_ring_;
     std::vector<uint8_t> bgp_rx_ring_;
+    uint64_t tx_acked_{0};
     uint64_t tx_base_{0};
     uint64_t tx_next_{0};
     uint64_t tx_sent_{0};

@@ -80,6 +80,31 @@ uint16_t pick_free_tcp_port() {
     return port;
 }
 
+uint16_t pick_free_udp_port() {
+    for (;;) {
+        int ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(ufd >= 0);
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        assert(::bind(ufd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0);
+        socklen_t len = sizeof(sin);
+        assert(::getsockname(ufd, reinterpret_cast<sockaddr*>(&sin), &len) == 0);
+        const uint16_t port = ntohs(sin.sin_port);
+        ::close(ufd);
+        assert(port != 0);
+
+        int tfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(tfd >= 0);
+        const int rc = ::bind(tfd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+        ::close(tfd);
+        if (rc == 0) {
+            return port;
+        }
+    }
+}
+
 size_t count_open_fds() {
     size_t count = 0;
     for (int fd = 0; fd < 512; ++fd) {
@@ -331,9 +356,9 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
     const uint16_t u_port_for_a = pick_free_tcp_port();
     uint16_t u_port_for_b = pick_free_tcp_port();
     while (u_port_for_b == u_port_for_a) u_port_for_b = pick_free_tcp_port();
-    uint16_t u_assist_port = pick_free_tcp_port();
+    uint16_t u_assist_port = pick_free_udp_port();
     while (u_assist_port == u_port_for_a || u_assist_port == u_port_for_b) {
-        u_assist_port = pick_free_tcp_port();
+        u_assist_port = pick_free_udp_port();
     }
 
     ModuleRegistry reg;
@@ -620,6 +645,176 @@ void test_upstream_assisted_nat1_p2p_lateral_bgp_peering() {
     ::unlink(f_assist.c_str());
 }
 
+void test_p2p_listener_allow_from_enforcement() {
+    std::array<uint8_t, 32> psk{}, assist_secret{};
+    RAND_bytes(psk.data(), psk.size());
+    RAND_bytes(assist_secret.data(), assist_secret.size());
+    const std::string pid = std::to_string(::getpid());
+    const std::string f_psk =
+        write_secret_file("/tmp/n2_p2p_acl_psk_" + pid + ".key", b64_encode(psk) + "\n");
+    const std::string f_assist = write_secret_file(
+        "/tmp/n2_p2p_acl_assist_" + pid + ".key", b64_encode(assist_secret) + "\n");
+
+    P2pAssistConfig acfg;
+    acfg.enabled = true;
+    acfg.listen = "127.0.0.1";
+    acfg.port = pick_free_udp_port();
+    acfg.secret_file = f_assist;
+    P2pAssistServer assist(acfg);
+    std::string err;
+    assert(assist.start(err));
+    const uint16_t assist_port = assist.bound_port();
+    assert(assist_port != 0);
+
+    const auto& mod = modules::nitrogen();
+
+    // 1. Non-matching `allowFrom` on a P2P listener (`spec.accept`) must immediately
+    //    reject the hole-punched socket before establishing a Nitrogen session.
+    {
+        const uint16_t b_bind_port = pick_free_tcp_port();
+        LinkP2pConfig p2p_b;
+        p2p_b.enabled = true;
+        p2p_b.assist_address = "127.0.0.1";
+        p2p_b.assist_port = assist_port;
+        p2p_b.secret_file = f_assist;
+        p2p_b.rendezvous_id_hex = "44444444444444444444444444444444";
+        p2p_b.bind_address = "127.0.0.1";
+        p2p_b.bind_port = b_bind_port;
+        p2p_b.enable_ipv6 = false;
+        p2p_b.mapped_endpoints = {"127.0.0.1:" + std::to_string(b_bind_port)};
+        p2p_b.punch_timeout_ms = 800;
+
+        LinkP2pConfig p2p_a = p2p_b;
+        p2p_a.bind_port = 0;
+        p2p_a.mapped_endpoints.clear();
+
+        P2pPunchCoordinator coord_b(p2p_b, P2pPunchRole::Listen);
+        P2pPunchCoordinator coord_a(p2p_a, P2pPunchRole::Dial);
+        assert(coord_b.init(err));
+        assert(coord_a.init(err));
+
+        Stats stats_a, stats_b;
+        LinkSpec listen_spec;
+        listen_spec.name = "p2p-acl-deny-listen";
+        listen_spec.protocol = "nitrogen";
+        listen_spec.mode = LinkMode::Listen;
+        listen_spec.p2p_enabled = true;
+        listen_spec.streams = 0;
+        listen_spec.streams_explicit = true;
+        listen_spec.allow_from = {"192.0.2.0/24"};
+        listen_spec.settings = {
+            {"linkId", "44444444444444444444444444444444"},
+            {"pskFile", f_psk},
+        };
+        listen_spec.accept = [&](std::string& aerr) { return coord_b.accept_stream(aerr); };
+        listen_spec.cancel_io = [&]() { coord_b.stop(); };
+
+        LinkSpec dial_spec;
+        dial_spec.name = "p2p-acl-deny-dial";
+        dial_spec.protocol = "nitrogen";
+        dial_spec.mode = LinkMode::Dial;
+        dial_spec.p2p_enabled = true;
+        dial_spec.streams = 0;
+        dial_spec.streams_explicit = true;
+        dial_spec.settings = listen_spec.settings;
+        dial_spec.dial = [&](const std::string&, std::string& derr) {
+            return coord_a.dial_stream(derr);
+        };
+        dial_spec.cancel_io = [&]() { coord_a.stop(); };
+
+        auto listener = mod.make_link(listen_spec, stats_b, err);
+        assert(listener != nullptr);
+        auto dialer = mod.make_link(dial_spec, stats_a, err);
+        assert(dialer != nullptr);
+
+        // Wait until at least one P2P TCP hole-punch pair succeeds and is handed to `spec.accept`.
+        assert(wait_until([&] {
+            return assist.stats().pairs_matched >= 1 && coord_b.stats().succeeded >= 1;
+        }, 4000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        // Nitrogen's P2P `allowFrom` enforcement must reject `127.0.0.1` before session open!
+        assert(!listener->bgp_channel().session_open());
+        assert(listener->metrics().state == LinkHealthState::Down);
+
+        dialer->stop();
+        listener->stop();
+        coord_a.stop();
+        coord_b.stop();
+    }
+
+    // 2. Whitelisted IPv4-mapped IPv6 CIDR (`::ffff:127.0.0.0/104`) on a P2P listener
+    //    admits the `127.0.0.1` hole-punched peer and passes BGP + IP traffic.
+    {
+        const uint16_t b_bind_port = pick_free_tcp_port();
+        LinkP2pConfig p2p_b;
+        p2p_b.enabled = true;
+        p2p_b.assist_address = "127.0.0.1";
+        p2p_b.assist_port = assist_port;
+        p2p_b.secret_file = f_assist;
+        p2p_b.rendezvous_id_hex = "55555555555555555555555555555555";
+        p2p_b.bind_address = "127.0.0.1";
+        p2p_b.bind_port = b_bind_port;
+        p2p_b.enable_ipv6 = false;
+        p2p_b.mapped_endpoints = {"127.0.0.1:" + std::to_string(b_bind_port)};
+        p2p_b.punch_timeout_ms = 1500;
+
+        LinkP2pConfig p2p_a = p2p_b;
+        p2p_a.bind_port = 0;
+        p2p_a.mapped_endpoints.clear();
+
+        P2pPunchCoordinator coord_b(p2p_b, P2pPunchRole::Listen);
+        P2pPunchCoordinator coord_a(p2p_a, P2pPunchRole::Dial);
+        assert(coord_b.init(err));
+        assert(coord_a.init(err));
+
+        Stats stats_a, stats_b;
+        LinkSpec listen_spec;
+        listen_spec.name = "p2p-acl-allow-listen";
+        listen_spec.protocol = "nitrogen";
+        listen_spec.mode = LinkMode::Listen;
+        listen_spec.p2p_enabled = true;
+        listen_spec.streams = 0;
+        listen_spec.streams_explicit = true;
+        listen_spec.allow_from = {"::ffff:127.0.0.0/104"};
+        listen_spec.settings = {
+            {"linkId", "55555555555555555555555555555555"},
+            {"pskFile", f_psk},
+        };
+        listen_spec.accept = [&](std::string& aerr) { return coord_b.accept_stream(aerr); };
+        listen_spec.cancel_io = [&]() { coord_b.stop(); };
+
+        LinkSpec dial_spec;
+        dial_spec.name = "p2p-acl-allow-dial";
+        dial_spec.protocol = "nitrogen";
+        dial_spec.mode = LinkMode::Dial;
+        dial_spec.p2p_enabled = true;
+        dial_spec.streams = 0;
+        dial_spec.streams_explicit = true;
+        dial_spec.settings = listen_spec.settings;
+        dial_spec.dial = [&](const std::string&, std::string& derr) {
+            return coord_a.dial_stream(derr);
+        };
+        dial_spec.cancel_io = [&]() { coord_a.stop(); };
+
+        auto listener = mod.make_link(listen_spec, stats_b, err);
+        assert(listener != nullptr);
+        auto dialer = mod.make_link(dial_spec, stats_a, err);
+        assert(dialer != nullptr);
+
+        verify_bidirectional_bgp_and_ip(*dialer, *listener);
+
+        dialer->stop();
+        listener->stop();
+        coord_a.stop();
+        coord_b.stop();
+    }
+
+    assist.stop();
+    ::unlink(f_psk.c_str());
+    ::unlink(f_assist.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -627,6 +822,7 @@ int main() {
     test_psk_single_stream_peer_link();
     test_hybrid_x25519_psk_multistream_peer_link();
     test_upstream_assisted_nat1_p2p_lateral_bgp_peering();
+    test_p2p_listener_allow_from_enforcement();
     assert(count_open_fds() == baseline_fds);
     return 0;
 }

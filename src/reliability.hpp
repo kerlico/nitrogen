@@ -37,6 +37,8 @@ inline constexpr size_t kRelHeaderBytes = 16;
 inline constexpr size_t kRelVirtualPrefixBytes = 10;  // be64(seq) + be16(ip_len)
 inline constexpr uint8_t kMaxFecDataShards = 16;
 inline constexpr uint8_t kMaxFecParityShards = 4;
+inline constexpr uint64_t kMaxValidRelSeq = (1ULL << 62);
+inline constexpr uint64_t kMaxFutureSeqJump = 65536;
 
 // ------------------------------------------------ GF(2^8) Cauchy Primitives ---
 
@@ -121,11 +123,13 @@ public:
     void stop();
 
     /// Resets sequence numbers and discards any in-progress partial FEC block (e.g. on fresh `OPEN`).
-    void reset_session();
+    void reset_session(uint64_t epoch = 0);
 
     /// Sends `ip_packet` according to `config_.mode`. Returns true if the primary packet
     /// (or its `1+1` duplicate fallback) was accepted by `emit_fn_`.
-    bool send_packet(std::span<const uint8_t> ip_packet, uint32_t flow_hash);
+    bool send_packet(std::span<const uint8_t> ip_packet,
+                     uint32_t flow_hash,
+                     uint64_t expected_epoch = 0);
 
     /// Flushes any open partial FEC block immediately (useful on graceful drain or tests).
     void flush_open_block();
@@ -154,6 +158,7 @@ private:
 
     std::mutex mu_;
     std::condition_variable cv_;
+    uint64_t epoch_{0};
     uint64_t next_seq_{0};
     uint32_t next_group_id_{1};
 
@@ -199,13 +204,17 @@ public:
     void stop();
 
     /// Clears deduplication state, reorder ring, and FEC groups on fresh session `OPEN`.
-    void reset_session(uint16_t negotiated_mtu);
+    void reset_session(uint16_t negotiated_mtu, uint64_t epoch = 0);
 
     /// Processes an authenticated `0x43 REL_DATA` body. Returns false on wire-format violation.
-    bool on_rel_data(std::span<const uint8_t> body, uint16_t negotiated_mtu);
+    bool on_rel_data(std::span<const uint8_t> body,
+                     uint16_t negotiated_mtu,
+                     uint64_t expected_epoch = 0);
 
     /// Processes an authenticated `0x44 REL_PARITY` body. Returns false on wire-format violation.
-    bool on_rel_parity(std::span<const uint8_t> body, uint16_t negotiated_mtu);
+    bool on_rel_parity(std::span<const uint8_t> body,
+                       uint16_t negotiated_mtu,
+                       uint64_t expected_epoch = 0);
 
     ReliabilityRxStats stats() const noexcept;
 
@@ -259,6 +268,7 @@ private:
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
+    uint64_t epoch_{0};
     uint16_t negotiated_mtu_{1360};
 
     uint64_t rx_base_seq_{0};

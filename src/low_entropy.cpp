@@ -2,6 +2,8 @@
 
 #include <openssl/chacha.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hkdf.h>
 
 #include <cstring>
 
@@ -13,45 +15,183 @@ namespace kerlico::nitrogen {
 
 namespace {
 
-consteval bool verify_base_alphabet() {
-    std::array<bool, 256> seen{};
-    size_t pop_sum = 0;
-    size_t printable_count = 0;
-    for (uint8_t b : kBaseLowEntropyAlphabet) {
-        if (seen[b]) return false;
-        seen[b] = true;
-        uint8_t v = b;
-        while (v != 0) {
-            pop_sum += (v & 1u);
-            v >>= 1u;
-        }
-        if ((b >= 0x20 && b <= 0x7E) || b == 0x09 || b == 0x0A || b == 0x0D) {
-            ++printable_count;
-        }
+consteval uint8_t byte_popcount(uint8_t b) noexcept {
+    uint8_t c = 0;
+    while (b != 0) {
+        c = static_cast<uint8_t>(c + (b & 1u));
+        b >>= 1u;
     }
-    // Exact mean popcount = 416 / 128 = 3.2500, printable/whitespace = 94 / 128 (73.44%).
-    return pop_sum == 416 && printable_count == 94;
+    return c;
 }
 
-consteval bool verify_printable_suffix_alphabet() {
-    std::array<bool, 256> seen{};
-    size_t pop_sum = 0;
-    for (uint8_t b : kPrintableSuffixAlphabet) {
-        if (b < 0x20 || b > 0x7E || seen[b]) return false;
-        seen[b] = true;
-        uint8_t v = b;
-        while (v != 0) {
-            pop_sum += (v & 1u);
-            v >>= 1u;
-        }
-    }
-    return pop_sum == 205;
+consteval bool is_printable_or_ws(uint8_t b) noexcept {
+    return (b >= 0x20u && b <= 0x7Eu) || b == 0x09u || b == 0x0Au || b == 0x0Du;
 }
 
-static_assert(verify_base_alphabet(),
-              "kBaseLowEntropyAlphabet must contain 128 unique low-popcount symbols");
-static_assert(verify_printable_suffix_alphabet(),
-              "kPrintableSuffixAlphabet must contain 64 unique low-popcount printable ASCII bytes");
+// Disjoint candidate pools covering 190 low/moderate-Hamming-weight ASCII and
+// binary framing bytes across `0x00..0xFF`. Each PSK selects a distinct 128-byte
+// subset across all 6 pools so no byte is universally invariant across links.
+struct CandidatePools {
+    std::array<uint8_t, 71> print_w1234{};
+    std::array<uint8_t, 20> print_w5{};
+    std::array<uint8_t, 7> print_w6{};
+    std::array<uint8_t, 22> bin_w012{};
+    std::array<uint8_t, 30> bin_w3{};
+    std::array<uint8_t, 40> bin_w4{};
+};
+
+consteval CandidatePools make_candidate_pools() {
+    CandidatePools p{};
+    size_t i_pw1234 = 0;
+    size_t i_pw5 = 0;
+    size_t i_pw6 = 0;
+    size_t i_bw012 = 0;
+    size_t i_bw3 = 0;
+    size_t i_bw4 = 0;
+
+    for (size_t v = 0; v < 256; ++v) {
+        const uint8_t b = static_cast<uint8_t>(v);
+        const uint8_t w = byte_popcount(b);
+        if (is_printable_or_ws(b)) {
+            if (w <= 4) {
+                p.print_w1234[i_pw1234++] = b;
+            } else if (w == 5) {
+                p.print_w5[i_pw5++] = b;
+            } else if (w == 6) {
+                p.print_w6[i_pw6++] = b;
+            }
+        } else {
+            if (w <= 2) {
+                p.bin_w012[i_bw012++] = b;
+            } else if (w == 3) {
+                p.bin_w3[i_bw3++] = b;
+            } else if (w == 4) {
+                p.bin_w4[i_bw4++] = b;
+            }
+        }
+    }
+    return p;
+}
+
+consteval bool verify_candidate_pools() {
+    const CandidatePools p = make_candidate_pools();
+    std::array<bool, 256> seen{};
+    auto check_span = [&](const uint8_t* data, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (seen[data[i]]) return false;
+            seen[data[i]] = true;
+        }
+        return true;
+    };
+    return check_span(p.print_w1234.data(), p.print_w1234.size()) &&
+           check_span(p.print_w5.data(), p.print_w5.size()) &&
+           check_span(p.print_w6.data(), p.print_w6.size()) &&
+           check_span(p.bin_w012.data(), p.bin_w012.size()) &&
+           check_span(p.bin_w3.data(), p.bin_w3.size()) &&
+           check_span(p.bin_w4.data(), p.bin_w4.size());
+}
+
+inline constexpr CandidatePools kCandidatePools = make_candidate_pools();
+static_assert(verify_candidate_pools(),
+              "LowEntropyTable candidate pools must contain 190 pairwise-disjoint byte values");
+
+// Unbiased bounded draw in `[0, bound)` from a 32-bit ChaCha20 word stream via Lemire's
+// rejection method so finite pool selections carry zero modulo or 16-bit multiplication bias.
+uint32_t draw_unbiased_u32(const uint8_t* stream,
+                           size_t stream_len,
+                           size_t& cursor,
+                           uint32_t bound) noexcept {
+    if (bound <= 1) return 0;
+    const uint32_t threshold = (0u - bound) % bound;
+    while (cursor + 4 <= stream_len) {
+        const uint32_t r = static_cast<uint32_t>(stream[cursor]) |
+                           (static_cast<uint32_t>(stream[cursor + 1]) << 8) |
+                           (static_cast<uint32_t>(stream[cursor + 2]) << 16) |
+                           (static_cast<uint32_t>(stream[cursor + 3]) << 24);
+        cursor += 4;
+        const uint64_t prod = static_cast<uint64_t>(r) * static_cast<uint64_t>(bound);
+        if (static_cast<uint32_t>(prod) >= threshold) {
+            return static_cast<uint32_t>(prod >> 32);
+        }
+    }
+    return 0;
+}
+
+template <size_t N>
+void sample_k_without_replacement(const std::array<uint8_t, N>& pool,
+                                  size_t k,
+                                  const uint8_t* stream,
+                                  size_t stream_len,
+                                  size_t& cursor,
+                                  uint8_t*& out) noexcept {
+    std::array<uint8_t, N> work = pool;
+    for (size_t i = 0; i < k; ++i) {
+        const uint32_t off =
+            draw_unbiased_u32(stream, stream_len, cursor, static_cast<uint32_t>(N - i));
+        const size_t pick = i + static_cast<size_t>(off);
+        const uint8_t chosen = work[pick];
+        work[pick] = work[i];
+        work[i] = chosen;
+        *out++ = chosen;
+    }
+    OPENSSL_cleanse(work.data(), work.size());
+}
+
+void derive_psk_alphabet(std::span<const uint8_t, 32> psk,
+                         std::array<uint8_t, 128>& out_alphabet,
+                         std::array<uint8_t, 32>& out_perm_key) noexcept {
+    static constexpr uint8_t kSalt[] = "kerlico/nitrogen/v3/low-entropy-psk";
+    static constexpr uint8_t kInfo[] = "alphabet-and-permutation";
+
+    uint8_t prk[32]{};
+    size_t prk_len = 0;
+    uint8_t okm[64]{};
+    const bool ok =
+        HKDF_extract(prk, &prk_len, EVP_sha256(), psk.data(), psk.size(), kSalt,
+                     sizeof(kSalt) - 1) == 1 &&
+        prk_len == 32 &&
+        HKDF_expand(okm, sizeof(okm), EVP_sha256(), prk, 32, kInfo, sizeof(kInfo) - 1) == 1;
+    OPENSSL_cleanse(prk, sizeof(prk));
+    if (!ok) {
+        // Fallback to direct ChaCha20 expansion if HKDF were ever unavailable.
+        const uint8_t zeros64[64]{};
+        const uint8_t nonce12[12]{};
+        CRYPTO_chacha_20(okm, zeros64, sizeof(okm), psk.data(), nonce12, 0);
+    }
+
+    uint8_t stream[1024]{};
+    const uint8_t zeros[sizeof(stream)]{};
+    const uint8_t nonce[12]{};
+    CRYPTO_chacha_20(stream, zeros, sizeof(stream), okm, nonce, 0);
+    std::memcpy(out_perm_key.data(), okm + 32, 32);
+    OPENSSL_cleanse(okm, sizeof(okm));
+
+    // Select 94 printable/whitespace bytes + 34 low-Hamming-weight binary framing bytes:
+    // - Mode bit 0: 71 of 71 w1..4 + 19 of 20 w5 + 4 of 7 w6 = 94 printable/ws
+    // - Mode bit 1: 70 of 71 w1..4 + 20 of 20 w5 + 4 of 7 w6 = 94 printable/ws
+    // - Plus 21 of 22 w0..2 + 12 of 30 w3 + 1 of 40 w4 = 34 binary framing bytes
+    // Total = 128 distinct symbols, popcount sum in [419, 425] (mean 3.27..3.32).
+    size_t cursor = 0;
+    const uint32_t mode = draw_unbiased_u32(stream, sizeof(stream), cursor, 2);
+    uint8_t* dst = out_alphabet.data();
+    if (mode == 0) {
+        sample_k_without_replacement(kCandidatePools.print_w1234, 71, stream, sizeof(stream),
+                                     cursor, dst);
+        sample_k_without_replacement(kCandidatePools.print_w5, 19, stream, sizeof(stream), cursor,
+                                     dst);
+    } else {
+        sample_k_without_replacement(kCandidatePools.print_w1234, 70, stream, sizeof(stream),
+                                     cursor, dst);
+        sample_k_without_replacement(kCandidatePools.print_w5, 20, stream, sizeof(stream), cursor,
+                                     dst);
+    }
+    sample_k_without_replacement(kCandidatePools.print_w6, 4, stream, sizeof(stream), cursor, dst);
+    sample_k_without_replacement(kCandidatePools.bin_w012, 21, stream, sizeof(stream), cursor, dst);
+    sample_k_without_replacement(kCandidatePools.bin_w3, 12, stream, sizeof(stream), cursor, dst);
+    sample_k_without_replacement(kCandidatePools.bin_w4, 1, stream, sizeof(stream), cursor, dst);
+
+    OPENSSL_cleanse(stream, sizeof(stream));
+}
 
 #if defined(__aarch64__)
 struct SpliceMasks {
@@ -99,31 +239,62 @@ inline void pack_8x7_to_56(uint64_t w, uint8_t* __restrict out) noexcept {
 }  // namespace
 
 LowEntropyTable::LowEntropyTable() noexcept {
-    enc = kBaseLowEntropyAlphabet;
-    dec_tagged.fill(0x00u);
-    for (size_t i = 0; i < 128; ++i) {
-        dec_tagged[enc[i]] = static_cast<uint8_t>(0x80u | i);
-    }
-    for (size_t i = 0; i < raw_pos.size(); ++i) {
-        raw_pos[i] = static_cast<uint8_t>((i * 7u + 3u) % kLowEntropyWireGroupBytes);
-    }
+    static constexpr std::array<uint8_t, 32> kDefaultSeed = {
+        0x4b, 0x65, 0x72, 0x6c, 0x69, 0x63, 0x6f, 0x2d,
+        0x4e, 0x69, 0x74, 0x72, 0x6f, 0x67, 0x65, 0x6e,
+        0x2d, 0x44, 0x65, 0x66, 0x61, 0x75, 0x6c, 0x74,
+        0x2d, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x30, 0x31,
+    };
+    init_keyed(kDefaultSeed);
 }
 
 LowEntropyTable::LowEntropyTable(const std::array<uint8_t, 32>& key) noexcept {
     init_keyed(key);
 }
 
-void LowEntropyTable::init_keyed(const std::array<uint8_t, 32>& key) noexcept {
-    uint8_t stream[1280]{};
-    const uint8_t zeros[1280]{};
-    const uint8_t nonce[12]{};
-    CRYPTO_chacha_20(stream, zeros, sizeof(zeros), key.data(), nonce, 0);
+LowEntropyTable::~LowEntropyTable() noexcept {
+    cleanse();
+}
 
-    enc = kBaseLowEntropyAlphabet;
+LowEntropyTable LowEntropyTable::from_psk(std::span<const uint8_t, 32> psk) noexcept {
+    std::array<uint8_t, 128> alphabet{};
+    std::array<uint8_t, 32> perm_key{};
+    derive_psk_alphabet(psk, alphabet, perm_key);
+
+    LowEntropyTable out;
+    out.init_keyed(perm_key, alphabet);
+
+    OPENSSL_cleanse(alphabet.data(), alphabet.size());
+    OPENSSL_cleanse(perm_key.data(), perm_key.size());
+    return out;
+}
+
+const LowEntropyTable& LowEntropyTable::instance() noexcept {
+    static const LowEntropyTable kDefault{};
+    return kDefault;
+}
+
+void LowEntropyTable::init_keyed(const std::array<uint8_t, 32>& key) noexcept {
+    std::array<uint8_t, 128> alphabet{};
+    std::array<uint8_t, 32> perm_key{};
+    derive_psk_alphabet(key, alphabet, perm_key);
+    init_keyed(perm_key, alphabet);
+    OPENSSL_cleanse(alphabet.data(), alphabet.size());
+    OPENSSL_cleanse(perm_key.data(), perm_key.size());
+}
+
+void LowEntropyTable::init_keyed(const std::array<uint8_t, 32>& session_key,
+                                 const std::array<uint8_t, 128>& base_alphabet) noexcept {
+    uint8_t stream[3072]{};
+    const uint8_t zeros[sizeof(stream)]{};
+    const uint8_t nonce[12]{};
+    CRYPTO_chacha_20(stream, zeros, sizeof(stream), session_key.data(), nonce, 0);
+
+    enc = base_alphabet;
+    size_t cursor = 0;
     for (size_t i = 127; i > 0; --i) {
-        const uint16_t r16 =
-            static_cast<uint16_t>(stream[2 * i]) | (static_cast<uint16_t>(stream[2 * i + 1]) << 8);
-        const size_t j = (static_cast<uint32_t>(r16) * static_cast<uint32_t>(i + 1)) >> 16;
+        const size_t j = static_cast<size_t>(
+            draw_unbiased_u32(stream, sizeof(stream), cursor, static_cast<uint32_t>(i + 1)));
         const uint8_t tmp = enc[i];
         enc[i] = enc[j];
         enc[j] = tmp;
@@ -134,11 +305,9 @@ void LowEntropyTable::init_keyed(const std::array<uint8_t, 32>& key) noexcept {
         dec_tagged[enc[i]] = static_cast<uint8_t>(0x80u | i);
     }
 
-    const uint8_t* pos_stream = stream + 256;
     for (size_t i = 0; i < raw_pos.size(); ++i) {
-        const uint16_t r16 = static_cast<uint16_t>(pos_stream[2 * i]) |
-                             (static_cast<uint16_t>(pos_stream[2 * i + 1]) << 8);
-        raw_pos[i] = static_cast<uint8_t>((static_cast<uint32_t>(r16) * 17u) >> 16);
+        raw_pos[i] = static_cast<uint8_t>(
+            draw_unbiased_u32(stream, sizeof(stream), cursor, kLowEntropyWireGroupBytes));
     }
 
     OPENSSL_cleanse(stream, sizeof(stream));
@@ -148,6 +317,42 @@ void LowEntropyTable::cleanse() noexcept {
     OPENSSL_cleanse(enc.data(), enc.size());
     OPENSSL_cleanse(dec_tagged.data(), dec_tagged.size());
     OPENSSL_cleanse(raw_pos.data(), raw_pos.size());
+}
+
+void LowEntropyTable::encode_groups_scalar(uint64_t frame_seq,
+                                           size_t start_group,
+                                           const uint8_t* __restrict raw_in,
+                                           size_t groups,
+                                           uint8_t* __restrict wire_out) const noexcept {
+    for (size_t g = 0; g < groups; ++g) {
+        const uint8_t* s = raw_in + g * kLowEntropyRawGroupBytes;
+        uint8_t* d = wire_out + g * kLowEntropyWireGroupBytes;
+        const uint8_t p = raw_pos_at(frame_seq, start_group + g);
+
+        const uint64_t u0 = unpack_56_to_8x7(s);
+        const uint64_t u1 = unpack_56_to_8x7(s + 7);
+        uint8_t e[16];
+        e[0] = enc[(u0 >> 0) & 0x7Fu];
+        e[1] = enc[(u0 >> 8) & 0x7Fu];
+        e[2] = enc[(u0 >> 16) & 0x7Fu];
+        e[3] = enc[(u0 >> 24) & 0x7Fu];
+        e[4] = enc[(u0 >> 32) & 0x7Fu];
+        e[5] = enc[(u0 >> 40) & 0x7Fu];
+        e[6] = enc[(u0 >> 48) & 0x7Fu];
+        e[7] = enc[(u0 >> 56) & 0x7Fu];
+        e[8] = enc[(u1 >> 0) & 0x7Fu];
+        e[9] = enc[(u1 >> 8) & 0x7Fu];
+        e[10] = enc[(u1 >> 16) & 0x7Fu];
+        e[11] = enc[(u1 >> 24) & 0x7Fu];
+        e[12] = enc[(u1 >> 32) & 0x7Fu];
+        e[13] = enc[(u1 >> 40) & 0x7Fu];
+        e[14] = enc[(u1 >> 48) & 0x7Fu];
+        e[15] = enc[(u1 >> 56) & 0x7Fu];
+
+        if (p > 0) std::memcpy(d, e, p);
+        d[p] = s[14];
+        if (p < 16) std::memcpy(d + p + 1, e + p, 16 - p);
+    }
 }
 
 void LowEntropyTable::encode_groups(uint64_t frame_seq,
@@ -179,36 +384,44 @@ void LowEntropyTable::encode_groups(uint64_t frame_seq,
         d[16] = (p == 16) ? s[14] : vgetq_lane_u8(enc16, 15);
     }
 #else
-    for (size_t g = 0; g < groups; ++g) {
-        const uint8_t* s = raw_in + g * kLowEntropyRawGroupBytes;
-        uint8_t* d = wire_out + g * kLowEntropyWireGroupBytes;
-        const uint8_t p = raw_pos_at(frame_seq, start_group + g);
-
-        const uint64_t u0 = unpack_56_to_8x7(s);
-        const uint64_t u1 = unpack_56_to_8x7(s + 7);
-        uint8_t e[16];
-        e[0] = enc[(u0 >> 0) & 0x7Fu];
-        e[1] = enc[(u0 >> 8) & 0x7Fu];
-        e[2] = enc[(u0 >> 16) & 0x7Fu];
-        e[3] = enc[(u0 >> 24) & 0x7Fu];
-        e[4] = enc[(u0 >> 32) & 0x7Fu];
-        e[5] = enc[(u0 >> 40) & 0x7Fu];
-        e[6] = enc[(u0 >> 48) & 0x7Fu];
-        e[7] = enc[(u0 >> 56) & 0x7Fu];
-        e[8] = enc[(u1 >> 0) & 0x7Fu];
-        e[9] = enc[(u1 >> 8) & 0x7Fu];
-        e[10] = enc[(u1 >> 16) & 0x7Fu];
-        e[11] = enc[(u1 >> 24) & 0x7Fu];
-        e[12] = enc[(u1 >> 32) & 0x7Fu];
-        e[13] = enc[(u1 >> 40) & 0x7Fu];
-        e[14] = enc[(u1 >> 48) & 0x7Fu];
-        e[15] = enc[(u1 >> 56) & 0x7Fu];
-
-        if (p > 0) std::memcpy(d, e, p);
-        d[p] = s[14];
-        if (p < 16) std::memcpy(d + p + 1, e + p, 16 - p);
-    }
+    encode_groups_scalar(frame_seq, start_group, raw_in, groups, wire_out);
 #endif
+}
+
+bool LowEntropyTable::decode_groups_scalar(uint64_t frame_seq,
+                                           size_t start_group,
+                                           const uint8_t* wire_in,
+                                           size_t groups,
+                                           uint8_t* raw_out) const noexcept {
+    const uint8_t* dtab = dec_tagged.data();
+    for (size_t g = 0; g < groups; ++g) {
+        const uint8_t* s = wire_in + g * kLowEntropyWireGroupBytes;
+        uint8_t* d = raw_out + g * kLowEntropyRawGroupBytes;
+        const uint8_t p = raw_pos_at(frame_seq, start_group + g);
+        const uint8_t raw14 = s[p];
+
+        uint8_t e[16];
+        if (p > 0) std::memcpy(e, s, p);
+        if (p < 16) std::memcpy(e + p, s + p + 1, 16 - p);
+
+        uint64_t w0 = 0;
+        uint64_t w1 = 0;
+        uint8_t ok_all = 0x80u;
+        for (size_t j = 0; j < 8; ++j) {
+            const uint8_t t0 = dtab[e[j]];
+            const uint8_t t1 = dtab[e[8 + j]];
+            ok_all &= (t0 & t1);
+            w0 |= uint64_t(t0 & 0x7Fu) << (8 * j);
+            w1 |= uint64_t(t1 & 0x7Fu) << (8 * j);
+        }
+        if ((ok_all & 0x80u) == 0) {
+            return false;
+        }
+        pack_8x7_to_56(w0, d);
+        pack_8x7_to_56(w1, d + 7);
+        d[14] = raw14;
+    }
+    return true;
 }
 
 bool LowEntropyTable::decode_groups(uint64_t frame_seq,
@@ -252,35 +465,7 @@ bool LowEntropyTable::decode_groups(uint64_t frame_seq,
     }
     return true;
 #else
-    const uint8_t* dtab = dec_tagged.data();
-    for (size_t g = 0; g < groups; ++g) {
-        const uint8_t* s = wire_in + g * kLowEntropyWireGroupBytes;
-        uint8_t* d = raw_out + g * kLowEntropyRawGroupBytes;
-        const uint8_t p = raw_pos_at(frame_seq, start_group + g);
-        const uint8_t raw14 = s[p];
-
-        uint8_t e[16];
-        if (p > 0) std::memcpy(e, s, p);
-        if (p < 16) std::memcpy(e + p, s + p + 1, 16 - p);
-
-        uint64_t w0 = 0;
-        uint64_t w1 = 0;
-        uint8_t ok_all = 0x80u;
-        for (size_t j = 0; j < 8; ++j) {
-            const uint8_t t0 = dtab[e[j]];
-            const uint8_t t1 = dtab[e[8 + j]];
-            ok_all &= (t0 & t1);
-            w0 |= uint64_t(t0 & 0x7Fu) << (8 * j);
-            w1 |= uint64_t(t1 & 0x7Fu) << (8 * j);
-        }
-        if ((ok_all & 0x80u) == 0) {
-            return false;
-        }
-        pack_8x7_to_56(w0, d);
-        pack_8x7_to_56(w1, d + 7);
-        d[14] = raw14;
-    }
-    return true;
+    return decode_groups_scalar(frame_seq, start_group, wire_in, groups, raw_out);
 #endif
 }
 

@@ -3,25 +3,28 @@
 /// Unified Nitrogen low-entropy polymorphic TCP carrier:
 /// - 1-RTT ephemeral-X25519 PFS handshake (`M1 -> M2`) pre-authenticated under
 ///   pinned X25519 static keys and/or a 32-byte PSK (`K_root`), using a
-///   12-byte sanitized printable-ASCII preamble salt (`preamble[12]`) to derive
-///   a fresh per-connection `15-to-17` `LowEntropyTable`, ChaCha20-masked
-///   24-bit frame header, 1-byte-granularity printable-ASCII outer suffix
-///   (`36..99` B), back-to-back initial TCP write segmentation, `±300 s`
-///   timestamp + two-epoch `4096`-slot `nonce_i` anti-replay cache, and
-///   zero-response tarpit draining against invalid probes.
+///   per-link PSK-derived 128-symbol low-entropy base alphabet and a 12-byte
+///   sanitized printable-ASCII preamble salt (`preamble[12]`) to derive a
+///   fresh per-connection `15-to-17` `LowEntropyTable`, ChaCha20-masked
+///   24-bit frame header, 1-byte-granularity full-printable-ASCII outer suffix
+///   (`36..99` B, optional `\r\n` trailer), back-to-back initial TCP write
+///   segmentation, `±300 s` timestamp + three-epoch `4096`-slot `nonce_i`
+///   anti-replay cache, and unified randomized zero-response probe draining.
 /// - Batched AEAD data frames (`AES-256-GCM` default or `ChaCha20-Poly1305`)
-///   packing multiple queued sub-records up to `16,432` B per seal, masking a
-///   24-bit header (`plain_len` + `outer_suffix_len` + check nibble) via a
-///   ChaCha20 keystream, encoding bodies through a session-keyed `15-to-17`
-///   aperiodic codec (`popcount < 3.35`, full 256-byte support), and appending
-///   1-byte-granularity outer printable-ASCII suffixes so wire lengths carry
-///   zero mod-8 or mod-17 alignment bias.
+///   packing multiple queued sub-records up to `16,436` B per seal, masking a
+///   24-bit header (`plain_len` + `outer_suffix_len` + check bits) via a
+///   ChaCha20 keystream, encoding bodies through a link-keyed, session-permuted
+///   `15-to-17` aperiodic codec (`popcount < 3.36`, full 256-byte support), and
+///   appending 1-byte-granularity outer printable-ASCII suffixes across a
+///   multiple-of-17 length span (`0..16` or `0..33` B) so wire lengths carry
+///   uniform mod-17 and mod-8 coverage.
 
 #include "kerlico/outbound/outbound.hpp"
 #include "low_entropy.hpp"
 
 #include <nlohmann/json.hpp>
 #include <openssl/aead.h>
+#include <openssl/crypto.h>
 
 #include <array>
 #include <atomic>
@@ -45,11 +48,11 @@ inline constexpr size_t kCarrierLinkIdBytes = 16;
 inline constexpr size_t kCarrierHandshakeNonceBytes = 16;
 inline constexpr uint8_t kRecordPadEnd = 0x00;
 
-// `16,436 + 3 (hdr) + 16 (tag) = 16,455 = 15 * 1,097` (`18,649` body + `0..31` suffix wire B).
+// `16,436 + 3 (hdr) + 16 (tag) = 16,455 = 15 * 1,097` (`18,649` body + `0..33` suffix wire B).
 inline constexpr size_t kCarrierMinPlaintextBytes = 3;
 inline constexpr size_t kCarrierMaxPlaintextBytes = 16436;
 inline constexpr size_t kCarrierMaxSubRecordBodyBytes = 16383;
-inline constexpr size_t kCarrierMaxOuterSuffixBytes = 31;
+inline constexpr size_t kCarrierMaxOuterSuffixBytes = 33;
 inline constexpr uint64_t kCarrierSoftFrameLimit = (1ULL << 23);
 inline constexpr uint64_t kCarrierHardFrameLimit = (1ULL << 24);
 inline constexpr int64_t kCarrierReplayWindowSec = 300;
@@ -92,23 +95,36 @@ bool load_secret_key_file_32(const std::string& link_name,
 void derive_x25519_public(const std::array<uint8_t, kCarrierKeyBytes>& private_key,
                           std::array<uint8_t, kCarrierKeyBytes>& public_out) noexcept;
 
-/// Bounded two-epoch (`2 x 4096` x 16 B) initiator-nonce anti-replay cache shared
-/// across listener handshakes on one link.
+/// Bounded three-epoch (`3 x 4096` x 16 B) initiator-nonce anti-replay cache shared
+/// across listener handshakes on one link, covering the full `600 s` (`±300 s`)
+/// validity window with monotonic wall-clock clamping inside `mu_`.
 class CarrierReplayCache {
 public:
     static constexpr size_t kBucketCapacity = 4096;
 
-    /// Returns `true` and records `nonce` if `ts_sec` is within `±kCarrierReplayWindowSec`
-    /// of `now_sec` and `nonce` has not been seen; returns `false` on stale or replayed M1.
+    /// Samples wall-clock time under `mu_` and checks/records `(nonce, ts_sec)`.
     bool check_and_insert(const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
-                          int64_t ts_sec,
+                          uint64_t ts_sec);
+
+    /// Returns `true` and records `nonce` if `ts_sec` is a valid non-overflowing
+    /// Unix timestamp within `±kCarrierReplayWindowSec` of monotonically clamped
+    /// `now_sec` and `nonce` has not been seen; returns `false` otherwise.
+    bool check_and_insert(const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
+                          uint64_t ts_sec,
                           int64_t now_sec);
 
 private:
+    bool check_and_insert_locked(const std::array<uint8_t, kCarrierHandshakeNonceBytes>& nonce,
+                                 uint64_t ts_sec,
+                                 int64_t now_sec);
+
     std::mutex mu_;
+    bool initialized_{false};
+    int64_t max_seen_now_sec_{0};
     int64_t current_bucket_id_{0};
     std::vector<std::array<uint8_t, kCarrierHandshakeNonceBytes>> curr_bucket_;
     std::vector<std::array<uint8_t, kCarrierHandshakeNonceBytes>> prev_bucket_;
+    std::vector<std::array<uint8_t, kCarrierHandshakeNonceBytes>> older_bucket_;
 };
 
 struct CarrierLinkConfig {
@@ -123,9 +139,11 @@ struct CarrierLinkConfig {
     bool has_psk{false};
     std::array<uint8_t, kCarrierKeyBytes> psk{};
 
-    // Precomputed pre-handshake root key (populated when `load_files == true`).
+    // Precomputed pre-handshake root key and PSK-derived per-link low-entropy table
+    // (populated when `load_files == true`).
     bool root_ready{false};
     std::array<uint8_t, kCarrierKeyBytes> root_key{};
+    LowEntropyTable link_codec{};
 
     bool low_entropy{true};
     uint8_t padding_max{64};
@@ -151,7 +169,7 @@ bool parse_and_validate_carrier_settings(const std::string& link_name,
                                          bool load_files = true);
 
 /// Single-direction AEAD cipher state + ChaCha20 24-bit frame-header mask stream
-/// + keyed `15-to-17` low-entropy lookup table.
+/// + link-keyed, session-permuted `15-to-17` low-entropy lookup table.
 class CarrierDirectionState {
 public:
     CarrierDirectionState() noexcept;
@@ -167,6 +185,14 @@ public:
               const std::array<uint8_t, kCarrierKeyBytes>& hdr_mask_key,
               const std::array<uint8_t, kCarrierKeyBytes>& codec_key,
               bool low_entropy) noexcept;
+
+    bool init(CarrierCipher cipher,
+              const std::array<uint8_t, kCarrierKeyBytes>& aead_key,
+              const std::array<uint8_t, kCarrierKeyBytes>& hdr_mask_key,
+              const std::array<uint8_t, kCarrierKeyBytes>& codec_key,
+              const std::array<uint8_t, 128>& base_alphabet,
+              bool low_entropy) noexcept;
+
     void reset() noexcept;
 
     bool initialized() const noexcept { return initialized_; }
@@ -209,6 +235,15 @@ struct CarrierHandshakeOutput {
     CarrierDirectionState rx;
     std::array<uint8_t, 32> transcript_id{};
     uint8_t padding_max{64};
+
+    ~CarrierHandshakeOutput() {
+        OPENSSL_cleanse(transcript_id.data(), transcript_id.size());
+    }
+    CarrierHandshakeOutput() = default;
+    CarrierHandshakeOutput(const CarrierHandshakeOutput&) = delete;
+    CarrierHandshakeOutput& operator=(const CarrierHandshakeOutput&) = delete;
+    CarrierHandshakeOutput(CarrierHandshakeOutput&&) noexcept = default;
+    CarrierHandshakeOutput& operator=(CarrierHandshakeOutput&&) noexcept = default;
 };
 
 enum class CarrierWriteStatus : uint8_t {
@@ -219,8 +254,8 @@ enum class CarrierWriteStatus : uint8_t {
 
 /// Post-handshake Nitrogen TCP carrier stream supporting multi-record `16 KiB`
 /// batch packing, ChaCha20-masked 24-bit headers, inner random jitter padding,
-/// session-keyed `15-to-17` low-entropy wire encoding, 1-byte-granularity outer
-/// printable-ASCII suffixes, and short-write retention.
+/// link-keyed `15-to-17` low-entropy wire encoding, 1-byte-granularity outer
+/// printable-ASCII suffixes, short-write retention, and sticky fail-closed RX.
 class CarrierSession {
 public:
     CarrierSession() noexcept;
@@ -238,6 +273,7 @@ public:
     uint64_t tx_frames() const noexcept { return tx_.counter(); }
     uint64_t rx_frames() const noexcept { return rx_.counter(); }
     int64_t activated_ns() const noexcept { return activated_ns_; }
+    bool rx_failed() const noexcept { return rx_failed_; }
     int64_t last_rx_authenticated_ns() const noexcept {
         return last_rx_authenticated_ns_.load(std::memory_order_relaxed);
     }
@@ -258,21 +294,30 @@ public:
         return pending_tx_offset_ < pending_tx_wire_.size();
     }
 
-    CarrierWriteStatus flush_pending_tx(InboundStream& io, std::string& error);
+    CarrierWriteStatus flush_pending_tx(InboundStream& io,
+                                        std::string& error,
+                                        size_t* wire_bytes_out = nullptr);
 
+    /// Encodes `records` into `pending_tx_wire_` ONLY once `pending_tx_wire_` is
+    /// empty and flushes to `io`. Sets `*records_consumed_out` (if non-null) to
+    /// `records.size()` when `records` were committed into `pending_tx_wire_`, or
+    /// `0` if a prior pending frame blocked on `Again`/`Error` before encoding.
     CarrierWriteStatus send_batch(InboundStream& io,
                                   std::span<const LogicalRecordView> records,
                                   size_t* wire_bytes_out,
-                                  std::string& error);
+                                  std::string& error,
+                                  size_t* records_consumed_out = nullptr);
 
     CarrierWriteStatus send_record(InboundStream& io,
                                    uint8_t kind,
                                    std::span<const uint8_t> body,
                                    size_t* wire_bytes_out,
-                                   std::string& error);
+                                   std::string& error,
+                                   bool* record_consumed_out = nullptr);
 
     /// Receives and authenticates the next logical record (transparently unpacking
-    /// multi-record batch frames and discarding inner/outer padding).
+    /// multi-record batch frames and discarding inner/outer padding). Permanently
+    /// latches `rx_failed_` on any authentication or framing failure.
     bool receive_record(InboundStream& io,
                         uint8_t& kind_out,
                         std::vector<uint8_t>& body_out,
@@ -281,6 +326,7 @@ public:
 
 private:
     bool fill_rx_bytes(InboundStream& io, size_t needed, std::string& error);
+    bool fail_rx_permanently(std::string& error, const char* reason) noexcept;
 
     CarrierDirectionState tx_;
     CarrierDirectionState rx_;
@@ -288,6 +334,8 @@ private:
     uint8_t padding_max_{64};
     int64_t activated_ns_{0};
     std::atomic<int64_t> last_rx_authenticated_ns_{0};
+    bool rx_failed_{false};
+    bool pending_unacked_retry_{false};
 
     std::vector<uint8_t> tx_plain_scratch_;
     std::vector<uint8_t> tx_raw_scratch_;
@@ -308,8 +356,8 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
                               std::string& error);
 
 /// Executes Responder `M1 -> anti-replay -> M2` handshake over `io`.
-/// Enters silent zero-response tarpit drain on any invalid, unauthenticated, or
-/// replayed input so active probes observe zero protocol fingerprint.
+/// Enters unified randomized zero-response probe drain on any short, invalid,
+/// unauthenticated, or replayed input so probes observe zero response or timing cliff.
 bool carrier_server_handshake(const CarrierLinkConfig& cfg,
                               InboundStream& io,
                               CarrierSession& out,
