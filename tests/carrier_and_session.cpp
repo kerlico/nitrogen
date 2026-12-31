@@ -1073,6 +1073,18 @@ void test_replay_cache_psk_alphabet_and_carrier_hardening() {
 
             assert(!sb.rx_failed());
             assert(!sb.receive_record(*pipe.end_b, rk, rb, nullptr, eb));
+
+            // Returning 0 from `InboundStream::write` (aborted/closed landing stream) must fail
+            // closed immediately rather than spinning in `flush_pending_tx` or handshake writes.
+            struct ZeroWriteStream final : InboundStream {
+                size_t read(uint8_t*, size_t) override { return 0; }
+                size_t write(const uint8_t*, size_t) override { return 0; }
+            } zero_io;
+            std::string ez;
+            assert(sa.send_record(zero_io, kRecordPing, ctrl_ping, nullptr, ez) ==
+                   CarrierWriteStatus::Error);
+            CarrierSession hs_zero;
+            assert(!carrier_client_handshake(cfg_a, zero_io, hs_zero, ez));
             assert(sb.rx_failed());
             assert(!sb.receive_record(*pipe.end_b, rk, rb, nullptr, eb));
         }

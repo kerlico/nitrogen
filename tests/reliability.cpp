@@ -889,9 +889,9 @@ void test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh() {
         // Reject `UINT64_MAX`, `2^62`, and `rx_base_seq_ + kMaxFutureSeqJump + 1` on both
         // `on_rel_data` and `on_rel_parity` immediately with zero spin-loop hang!
         const auto t_dos_start = std::chrono::steady_clock::now();
-        for (uint64_t bad_seq :
-             {UINT64_MAX, UINT64_MAX - 1ULL, kMaxValidRelSeq, 19ULL + kMaxFutureSeqJump + 1ULL,
-              19ULL + 1'000'000ULL}) {
+        for (uint64_t bad_seq : std::initializer_list<uint64_t>{
+                 UINT64_MAX, UINT64_MAX - uint64_t(1), kMaxValidRelSeq,
+                 uint64_t(19) + kMaxFutureSeqJump + uint64_t(1), uint64_t(19 + 1'000'000)}) {
             assert(!rx.on_rel_data(wrap_rel_data(bad_seq, make_ipv4_packet(99999, 48)), 1360));
 
             std::vector<uint8_t> bad_parity(kRelHeaderBytes + kRelVirtualPrefixBytes + 48, 0);

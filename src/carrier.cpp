@@ -505,14 +505,8 @@ bool write_all_blocking(InboundStream& io, std::span<const uint8_t> data, std::s
         try {
             const size_t w = io.write(data.data() + sent, data.size() - sent);
             if (w == 0) {
-                int wfd = io.splice_write_fd();
-                if (wfd >= 0) {
-                    pollfd pfd{wfd, POLLOUT, 0};
-                    (void)::poll(&pfd, 1, 10);
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-                continue;
+                error = "handshake write closed";
+                return false;
             }
             sent += w;
         } catch (const OpenError& e) {
@@ -1488,7 +1482,8 @@ CarrierWriteStatus CarrierSession::flush_pending_tx(InboundStream& io,
             const size_t n = io.write(ptr, rem);
             if (n == 0) {
                 if (wire_bytes_out != nullptr) *wire_bytes_out = written_now;
-                return CarrierWriteStatus::Again;
+                error = "carrier stream write closed";
+                return CarrierWriteStatus::Error;
             }
             pending_tx_offset_ += n;
             written_now += n;
