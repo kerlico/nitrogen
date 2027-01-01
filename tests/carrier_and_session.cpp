@@ -1,5 +1,6 @@
 #include "carrier.hpp"
 #include "candidate_registry.hpp"
+#include "flow.hpp"
 #include "kerlico/module/module.hpp"
 #include "low_entropy.hpp"
 #include "session.hpp"
@@ -1566,6 +1567,103 @@ void test_single_flow_strict_ordering_under_burst() {
     listener->stop();
 }
 
+void test_flow_cache_balanced_and_slot_sfq() {
+    // 1. Balanced admission spreads 4 new flows 1:1 across 4 slots (zero birthday collisions)
+    //    and 8 new flows 2:2:2:2, while keeping every established flow strictly pinned.
+    BoundedFlowCache cache;
+    const uint32_t mask4 = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+    const int64_t t0 = 1'000'000'000LL;
+
+    std::array<uint8_t, 8> assigned{};
+    std::array<int, 5> counts4{};
+    for (uint64_t f = 0; f < 4; ++f) {
+        assigned[f] =
+            cache.pick_slot_balanced(0x1000u + f * 7919u, mask4, nullptr, nullptr, t0 + int64_t(f));
+        assert(assigned[f] >= 1 && assigned[f] <= 4);
+        ++counts4[assigned[f]];
+    }
+    for (int s = 1; s <= 4; ++s) {
+        assert(counts4[s] == 1);
+    }
+    // Next 4 flows bring counts to exactly [2, 2, 2, 2].
+    for (uint64_t f = 4; f < 8; ++f) {
+        assigned[f] =
+            cache.pick_slot_balanced(0x1000u + f * 7919u, mask4, nullptr, nullptr, t0 + int64_t(f));
+        assert(assigned[f] >= 1 && assigned[f] <= 4);
+        ++counts4[assigned[f]];
+    }
+    for (int s = 1; s <= 4; ++s) {
+        assert(counts4[s] == 2);
+    }
+    // Existing flows stay strictly pinned even if slot queues differ wildly.
+    std::array<size_t, 17> skewed_q{};
+    skewed_q[1] = 3 * 1024 * 1024;
+    const auto read_arr = [](const void* ctx, uint8_t s) noexcept -> size_t {
+        return (*static_cast<const std::array<size_t, 17>*>(ctx))[s];
+    };
+    for (uint64_t f = 0; f < 8; ++f) {
+        const uint8_t s =
+            cache.pick_slot_balanced(0x1000u + f * 7919u, mask4, read_arr, &skewed_q, t0 + 100);
+        assert(s == assigned[f]);
+    }
+
+    // 1b. Control-channel + 4 parallel data streams (e.g. iperf3 -P 4): LRU tie-break
+    //     guarantees the 4 data streams always span all 4 slots 1:1 (zero data collisions).
+    BoundedFlowCache cache2;
+    const uint8_t ctrl_slot =
+        cache2.pick_slot_balanced(0xCAFE0001u, mask4, nullptr, nullptr, t0);
+    assert(ctrl_slot >= 1 && ctrl_slot <= 4);
+    std::array<int, 5> data_counts{};
+    for (uint64_t f = 0; f < 4; ++f) {
+        const uint8_t ds = cache2.pick_slot_balanced(
+            0xBEEF0001u + f * 10007u, mask4, nullptr, nullptr, t0 + 50'000'000LL + int64_t(f));
+        assert(ds >= 1 && ds <= 4);
+        ++data_counts[ds];
+    }
+    for (int s = 1; s <= 4; ++s) {
+        assert(data_counts[s] == 1);
+    }
+
+    // 2. SlotStream SFQ: bully flow filling the slot tail-drops its own excess packets
+    //    (preserving contiguous older packets) while evicting from the bully's tail to
+    //    admit a second gentle flow, and dequeue interleaves both fairly.
+    SlotStream slot;
+    std::vector<uint8_t> bully(1200, 0xAA);
+    std::vector<uint8_t> gentle(1200, 0xBB);
+    size_t drops = 0;
+    for (size_t i = 0; i < kMaxSlotIpQueuePackets; ++i) {
+        size_t d = 0;
+        assert(slot.enqueue_data_record(kRecordIpv4, bully, /*flow_sig=*/1, &d));
+        drops += d;
+    }
+    assert(drops == 0);
+    // Additional packet from the same bully flow must cleanly tail-drop itself (return false, 0 evictions).
+    size_t self_evict = 99;
+    assert(!slot.enqueue_data_record(kRecordIpv4, bully, /*flow_sig=*/1, &self_evict));
+    assert(self_evict == 0);
+    // Now enqueue 16 packets from a second flow: must succeed by tail-dropping 16 bully packets.
+    size_t bully_evicted = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        size_t d = 0;
+        assert(slot.enqueue_data_record(kRecordIpv4, gentle, /*flow_sig=*/2, &d));
+        bully_evicted += d;
+    }
+    assert(bully_evicted == 16);
+
+    // First batch must interleave bully (0xAA) and gentle (0xBB) round-robin (not 12 bully!).
+    std::atomic<bool> stopped{false};
+    std::optional<QueuedControlFrame> ctrl;
+    std::vector<QueuedDataRecord> batch;
+    assert(slot.take_next(stopped, ctrl, batch) == SlotStream::Work::Data);
+    size_t seen_bully = 0, seen_gentle = 0;
+    for (const auto& r : batch) {
+        if (r.body[0] == 0xAA) ++seen_bully;
+        else if (r.body[0] == 0xBB) ++seen_gentle;
+    }
+    assert(seen_bully > 0 && seen_gentle > 0);
+    assert(seen_bully == seen_gentle || seen_bully == seen_gentle + 1);
+}
+
 }  // namespace
 
 int main() {
@@ -1575,6 +1673,7 @@ int main() {
     test_slot_queue_lifetime();
     test_low_entropy_simd_scalar_parity();
     test_single_flow_strict_ordering_under_burst();
+    test_flow_cache_balanced_and_slot_sfq();
     test_low_entropy_statistics_and_length_diversity();
     test_active_probe_silence_replay_and_short_writes();
     test_config_validation_and_secret_hygiene();

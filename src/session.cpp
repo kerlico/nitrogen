@@ -206,26 +206,47 @@ public:
         } else {
             const uint32_t usable_mask = tbl->usable_mask;
             if (usable_mask == 0) return false;
-            const uint8_t idx = (std::popcount(usable_mask) == 1)
-                                    ? static_cast<uint8_t>(std::countr_zero(usable_mask))
-                                    : flow_cache_.pick_slot(sig, usable_mask);
+            uint8_t idx = 0;
+            if (std::popcount(usable_mask) == 1) {
+                idx = static_cast<uint8_t>(std::countr_zero(usable_mask));
+            } else {
+                const auto read_slot_qbytes = [](const void* ctx, uint8_t s) noexcept -> size_t {
+                    const auto* t = static_cast<const FastSlotTable*>(ctx);
+                    if (s >= 1 && s <= t->negotiated_count && t->slots[s]) {
+                        return t->slots[s]->atomic_queued_bytes.load(std::memory_order_relaxed);
+                    }
+                    return 0;
+                };
+                idx = flow_cache_.pick_slot_balanced(sig, usable_mask, read_slot_qbytes, tbl.get());
+            }
             if (idx < 1 || idx > tbl->negotiated_count) return false;
             target = tbl->slots[idx];
         }
         if (!target) return false;
-        if (target->enqueue_ip(ip_packet)) {
+        size_t dropped_in_slot = 0;
+        if (target->enqueue_ip(ip_packet, sig, &dropped_in_slot)) {
+            if (dropped_in_slot > 0) {
+                tx_queue_drops_.fetch_add(dropped_in_slot, std::memory_order_relaxed);
+            }
             return true;
         }
+        if (dropped_in_slot > 0) {
+            tx_queue_drops_.fetch_add(dropped_in_slot, std::memory_order_relaxed);
+        }
         // Only migrate to another slot if `target` concurrently closed. When the assigned
-        // slot is live and its TX queue is full, tail-drop rather than spilling packets onto
-        // a different TCP carrier stream (which causes severe inner-TCP reordering).
+        // slot is live, never spill individual packets onto a different TCP carrier stream.
         if (target->closed.load(std::memory_order_acquire) && tbl->negotiated_count > 0) {
             for (uint8_t s = 1; s <= tbl->negotiated_count; ++s) {
                 const auto& cand = tbl->slots[s];
                 if (cand && cand != target &&
                     !cand->closed.load(std::memory_order_relaxed) &&
                     !cand->draining.load(std::memory_order_relaxed)) {
-                    if (cand->enqueue_ip(ip_packet)) {
+                    size_t fb_drops = 0;
+                    const bool ok = cand->enqueue_ip(ip_packet, sig, &fb_drops);
+                    if (fb_drops > 0) {
+                        tx_queue_drops_.fetch_add(fb_drops, std::memory_order_relaxed);
+                    }
+                    if (ok) {
                         return true;
                     }
                     break;
@@ -1287,8 +1308,12 @@ private:
     }
 
     void run_slot_stream(std::shared_ptr<SlotStream> st) {
-        if (st->single_stream_lowat && st->io) {
-            apply_single_stream_lowat(st->io->splice_write_fd());
+        if (st->io) {
+            if (st->single_stream_lowat) {
+                apply_single_stream_lowat(st->io->splice_write_fd());
+            } else if (st->is_data_slot) {
+                apply_multi_stream_lowat(st->io->splice_write_fd());
+            }
         }
 
         CompactThread tx_thread;

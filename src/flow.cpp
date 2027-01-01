@@ -4,6 +4,7 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <netinet/in.h>
 
@@ -239,6 +240,146 @@ uint8_t BoundedFlowCache::pick_slot(uint64_t sig, uint32_t usable_mask) noexcept
         }
     }
     set[victim] = Entry{sig, now_tick, chosen};
+    return chosen;
+}
+
+int64_t BoundedFlowCache::steady_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void BoundedFlowCache::record_recent_locked(uint64_t sig, uint8_t slot, int64_t now_ns) noexcept {
+    for (auto& r : recent_) {
+        if (r.sig == sig) {
+            r.slot = slot;
+            r.last_ns = now_ns;
+            return;
+        }
+    }
+    size_t idx = recent_cursor_;
+    // Prefer reclaiming an expired or empty slot before overwriting a live one.
+    for (size_t i = 0; i < kRecentRingSize; ++i) {
+        const size_t cand = (recent_cursor_ + i) & (kRecentRingSize - 1);
+        if (recent_[cand].sig == 0 ||
+            (now_ns - recent_[cand].last_ns) > kRecentActiveWindowNs) {
+            idx = cand;
+            break;
+        }
+    }
+    recent_[idx] = RecentFlow{sig, now_ns, slot};
+    recent_cursor_ = (idx + 1) & (kRecentRingSize - 1);
+}
+
+uint8_t BoundedFlowCache::balanced_select_locked(
+    uint64_t sig,
+    uint32_t usable_mask,
+    SlotQueueFn queued_bytes_fn,
+    const void* queued_bytes_ctx,
+    int64_t now_ns) noexcept {
+    std::array<uint32_t, 17> active_counts{};
+    for (const auto& r : recent_) {
+        if (r.sig != 0 && r.sig != sig && r.slot >= 1 && r.slot <= kMaxDataSlots &&
+            (usable_mask & (1u << r.slot)) != 0 &&
+            (now_ns - r.last_ns) <= kRecentActiveWindowNs) {
+            ++active_counts[r.slot];
+        }
+    }
+
+    uint8_t best_slot = 0;
+    uint32_t best_flows = UINT32_MAX;
+    size_t best_q_bucket = SIZE_MAX;
+    uint64_t best_assign_seq = UINT64_MAX;
+    uint64_t best_score = 0;
+    for (uint8_t s = 1; s <= kMaxDataSlots; ++s) {
+        if ((usable_mask & (1u << s)) == 0) continue;
+        const uint32_t flows = active_counts[s];
+        const size_t q_bytes =
+            (queued_bytes_fn != nullptr) ? queued_bytes_fn(queued_bytes_ctx, s) : 0;
+        const size_t q_bucket = q_bytes >> 16;  // 64 KiB granularity
+        const uint64_t last_seq = slot_last_assign_seq_[s];
+        const uint64_t score = mix64(sig ^ (uint64_t(s) * 0x9e3779b97f4a7c15ULL));
+        const bool better =
+            best_slot == 0 ||
+            flows < best_flows ||
+            (flows == best_flows && q_bucket < best_q_bucket) ||
+            (flows == best_flows && q_bucket == best_q_bucket && last_seq < best_assign_seq) ||
+            (flows == best_flows && q_bucket == best_q_bucket && last_seq == best_assign_seq &&
+             score > best_score);
+        if (better) {
+            best_slot = s;
+            best_flows = flows;
+            best_q_bucket = q_bucket;
+            best_assign_seq = last_seq;
+            best_score = score;
+        }
+    }
+    if (best_slot >= 1 && best_slot <= kMaxDataSlots) {
+        slot_last_assign_seq_[best_slot] = ++assign_seq_;
+    }
+    return best_slot;
+}
+
+uint8_t BoundedFlowCache::pick_slot_balanced(
+    uint64_t sig,
+    uint32_t usable_mask,
+    SlotQueueFn queued_bytes_fn,
+    const void* queued_bytes_ctx,
+    int64_t now_ns) noexcept {
+    constexpr uint32_t kValidDataSlotsMask = ((1u << (kMaxDataSlots + 1)) - 1u) & ~1u;
+    usable_mask &= kValidDataSlotsMask;
+    if (usable_mask == 0) return 0;
+    if (sig == 0) sig = 1;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (tick_ == UINT32_MAX) {
+        for (auto& s : sets_) {
+            for (auto& e : s) {
+                e.tick >>= 1;
+            }
+        }
+        tick_ >>= 1;
+    }
+    const uint32_t now_tick = ++tick_;
+    auto& set = sets_[sig & (kNumSets - 1)];
+
+    for (auto& e : set) {
+        if (e.sig == sig) {
+            if (e.slot >= 1 && e.slot <= kMaxDataSlots &&
+                ((usable_mask & (1u << e.slot)) != 0)) {
+                e.tick = now_tick;
+                // Refresh recency periodically (every 64 packets) to keep active flows tracked.
+                if ((now_tick & 63u) == 0) {
+                    const int64_t ts = (now_ns >= 0) ? now_ns : steady_now_ns();
+                    record_recent_locked(sig, e.slot, ts);
+                }
+                return e.slot;
+            }
+            const int64_t ts = (now_ns >= 0) ? now_ns : steady_now_ns();
+            const uint8_t reassigned = balanced_select_locked(
+                sig, usable_mask, queued_bytes_fn, queued_bytes_ctx, ts);
+            e.slot = reassigned;
+            e.tick = now_tick;
+            record_recent_locked(sig, reassigned, ts);
+            return reassigned;
+        }
+    }
+
+    const int64_t ts = (now_ns >= 0) ? now_ns : steady_now_ns();
+    const uint8_t chosen =
+        balanced_select_locked(sig, usable_mask, queued_bytes_fn, queued_bytes_ctx, ts);
+    size_t victim = 0;
+    for (size_t i = 0; i < kWays; ++i) {
+        if (set[i].sig == 0) {
+            victim = i;
+            break;
+        }
+        if (set[i].tick < set[victim].tick) {
+            victim = i;
+        }
+    }
+    set[victim] = Entry{sig, now_tick, chosen};
+    record_recent_locked(sig, chosen, ts);
     return chosen;
 }
 

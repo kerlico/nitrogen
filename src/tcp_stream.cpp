@@ -34,6 +34,17 @@ void apply_single_stream_lowat(int fd) noexcept {
 #endif
 }
 
+void apply_multi_stream_lowat(int fd) noexcept {
+    if (fd < 0) return;
+#ifdef TCP_NOTSENT_LOWAT
+    // Multi-stream data carriers need enough unsent runway to keep high-BDP BBR
+    // pipelines fed across scheduler wakeups without going app_limited (even when
+    // host sysctl net.ipv4.tcp_notsent_lowat is tiny, e.g. 16 KiB).
+    int lowat = 1048576;  // 1 MiB
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+#endif
+}
+
 namespace {
 
 // Abort interrupts I/O without closing the descriptor. The last stream

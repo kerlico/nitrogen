@@ -3,6 +3,7 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,7 +17,8 @@ namespace kerlico::nitrogen {
 
 inline constexpr size_t kMaxSlotIpQueuePackets = 2048;
 inline constexpr size_t kMaxSlotIpQueueBytes = 4 * 1024 * 1024;
-inline constexpr size_t kMaxSlotRecPoolEntries = 256;
+inline constexpr size_t kMaxSlotRecPoolEntries = 512;
+inline constexpr size_t kSlotFairQueueBuckets = 64;
 inline constexpr size_t kMaxControlQueueFrames = 512;
 inline constexpr size_t kReservedBgpAckControlFrames = 64;
 inline constexpr size_t kMaxTxCoalesceRecords = 32;
@@ -161,17 +163,42 @@ struct SlotStream {
         if (wake) tx_cv.notify_one();
     }
 
-    bool enqueue_data_record(uint8_t kind, std::span<const uint8_t> body) {
+    bool enqueue_data_record(uint8_t kind,
+                             std::span<const uint8_t> body,
+                             uint64_t flow_sig = 0,
+                             size_t* evicted_out = nullptr) {
+        if (evicted_out != nullptr) *evicted_out = 0;
+        const uint8_t bidx = static_cast<uint8_t>(flow_sig & (kSlotFairQueueBuckets - 1));
         bool wake = false;
+        size_t evicted = 0;
+        bool refresh_ts = false;
         {
             std::lock_guard<std::mutex> lock(tx_mu);
             if (closed.load(std::memory_order_relaxed)) {
                 return false;
             }
-            if (ip_queue.size() >= kMaxSlotIpQueuePackets ||
-                ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
+            if (body.size() > kMaxSlotIpQueueBytes) {
                 return false;
             }
+            // Enforce total slot cap via longest-bucket tail-drop:
+            // - If the arriving flow's own bucket is already the longest (or sole)
+            //   bucket, cleanly tail-drop the arriving packet (zero eviction, preserves
+            //   contiguous in-order delivery for BBRv1 and CUBIC alike).
+            // - If another bully bucket is strictly longer, tail-drop from that bully
+            //   bucket so gentle/new flows are never locked out.
+            while (ip_queue_packets >= kMaxSlotIpQueuePackets ||
+                   ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
+                const int victim = find_longest_bucket_locked();
+                if (victim < 0 || static_cast<uint8_t>(victim) == bidx ||
+                    buckets[static_cast<uint8_t>(victim)].bytes <= buckets[bidx].bytes) {
+                    atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
+                    if (evicted_out != nullptr) *evicted_out = evicted;
+                    return false;
+                }
+                pop_bucket_tail_drop_locked(static_cast<uint8_t>(victim));
+                ++evicted;
+            }
+
             QueuedDataRecord rec;
             if (!rec_pool.empty()) {
                 rec = std::move(rec_pool.back());
@@ -179,26 +206,51 @@ struct SlotStream {
             }
             rec.kind = kind;
             rec.body.assign(body.begin(), body.end());
-            ip_queue.push_back(std::move(rec));
+            auto& b = buckets[bidx];
+            if (!b.active) {
+                b.active = true;
+                active_buckets.push_back(bidx);
+            }
+            b.queue.push_back(std::move(rec));
+            b.bytes += body.size();
+            ++ip_queue_packets;
             ip_queue_bytes += body.size();
+            ++enqueue_seq;
+            refresh_ts = (ip_queue_packets == 1) || ((enqueue_seq & 63u) == 0);
             atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
-            last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
             wake = writer_waiting;
         }
+        if (refresh_ts) {
+            last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
+        }
+        if (evicted_out != nullptr) *evicted_out = evicted;
         if (wake) tx_cv.notify_one();
         return true;
     }
 
-    bool enqueue_ip(std::span<const uint8_t> pkt) {
+    bool enqueue_ip(std::span<const uint8_t> pkt,
+                    uint64_t flow_sig = 0,
+                    size_t* evicted_out = nullptr) {
         const uint8_t ip_kind =
             (!pkt.empty() && static_cast<uint8_t>(pkt[0] >> 4) == 4) ? kRecordIpv4 : kRecordIpv6;
-        return enqueue_data_record(ip_kind, pkt);
+        return enqueue_data_record(ip_kind, pkt, flow_sig, evicted_out);
     }
 
     std::deque<QueuedDataRecord> take_leftover_data_records() noexcept {
         std::lock_guard<std::mutex> lock(tx_mu);
         std::deque<QueuedDataRecord> out;
-        out.swap(ip_queue);
+        while (!active_buckets.empty()) {
+            const uint8_t bidx = active_buckets.front();
+            active_buckets.pop_front();
+            auto& b = buckets[bidx];
+            while (!b.queue.empty()) {
+                out.push_back(std::move(b.queue.front()));
+                b.queue.pop_front();
+            }
+            b.bytes = 0;
+            b.active = false;
+        }
+        ip_queue_packets = 0;
         ip_queue_bytes = 0;
         atomic_queued_bytes.store(0, std::memory_order_relaxed);
         return out;
@@ -211,8 +263,7 @@ struct SlotStream {
     enum class Work { Closed, Control, Bgp, Data };
 
     // The sole writer waits without the link mutex. Control has priority over
-    // slot-zero BGP, then IP. All returned records own their payloads and can
-    // be sent after releasing tx_mu. Closed slots keep unsent data for rescue.
+    // slot-zero BGP, then round-robin SFQ IP data across active buckets.
     Work take_next(const std::atomic<bool>& stopped,
                    std::optional<QueuedControlFrame>& ctrl,
                    std::vector<QueuedDataRecord>& data_batch) {
@@ -234,7 +285,7 @@ struct SlotStream {
         };
         auto has_work = [&] {
             return shutting_down() || !ctrl_queue.empty() ||
-                   (slot == 0 && bgp_data_ready) || !ip_queue.empty();
+                   (slot == 0 && bgp_data_ready) || ip_queue_packets > 0;
         };
         if (!has_work()) {
             writer_waiting = true;
@@ -250,12 +301,36 @@ struct SlotStream {
         if (slot == 0 && bgp_data_ready) return Work::Bgp;
 
         size_t batch_bytes = 0;
-        while (!ip_queue.empty() && data_batch.size() < kMaxTxCoalesceRecords) {
-            const size_t next_need = 3 + ip_queue.front().body.size();
-            if (!data_batch.empty() && batch_bytes + next_need > kCarrierMaxPlaintextBytes) break;
-            QueuedDataRecord rec = std::move(ip_queue.front());
-            ip_queue.pop_front();
+        size_t spins = 0;
+        const size_t max_spins = kMaxTxCoalesceRecords * 4;
+        while (!active_buckets.empty() && data_batch.size() < kMaxTxCoalesceRecords &&
+               spins < max_spins) {
+            ++spins;
+            const uint8_t bidx = active_buckets.front();
+            active_buckets.pop_front();
+            auto& b = buckets[bidx];
+            if (b.queue.empty()) {
+                b.active = false;
+                continue;
+            }
+
+            const size_t next_need = 3 + b.queue.front().body.size();
+            if (!data_batch.empty() && batch_bytes + next_need > kCarrierMaxPlaintextBytes) {
+                // Re-insert at front so this bucket keeps its turn next batch.
+                active_buckets.push_front(bidx);
+                break;
+            }
+
+            QueuedDataRecord rec = std::move(b.queue.front());
+            b.queue.pop_front();
+            b.bytes -= rec.body.size();
+            --ip_queue_packets;
             ip_queue_bytes -= rec.body.size();
+            if (!b.queue.empty()) {
+                active_buckets.push_back(bidx);
+            } else {
+                b.active = false;
+            }
             if (!rec.body.empty()) {
                 batch_bytes += next_need;
                 data_batch.push_back(std::move(rec));
@@ -287,6 +362,39 @@ struct SlotStream {
     }
 
 private:
+    struct FairBucket {
+        std::deque<QueuedDataRecord> queue;
+        size_t bytes{0};
+        bool active{false};
+    };
+
+    int find_longest_bucket_locked() const noexcept {
+        int best = -1;
+        size_t best_bytes = 0;
+        for (uint8_t bidx : active_buckets) {
+            const auto& b = buckets[bidx];
+            if (!b.queue.empty() && (best < 0 || b.bytes > best_bytes)) {
+                best = static_cast<int>(bidx);
+                best_bytes = b.bytes;
+            }
+        }
+        return best;
+    }
+
+    void pop_bucket_tail_drop_locked(uint8_t bidx) noexcept {
+        auto& b = buckets[bidx];
+        if (b.queue.empty()) return;
+        QueuedDataRecord victim = std::move(b.queue.back());
+        b.queue.pop_back();
+        b.bytes -= victim.body.size();
+        --ip_queue_packets;
+        ip_queue_bytes -= victim.body.size();
+        if (rec_pool.size() < kMaxSlotRecPoolEntries && victim.body.capacity() <= 4096) {
+            victim.body.clear();
+            rec_pool.push_back(std::move(victim));
+        }
+    }
+
     static int64_t enqueue_time_ns() noexcept {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -298,9 +406,12 @@ private:
     std::mutex tx_mu;
     std::condition_variable tx_cv;
     std::deque<QueuedControlFrame> ctrl_queue;
-    std::deque<QueuedDataRecord> ip_queue;
+    std::array<FairBucket, kSlotFairQueueBuckets> buckets{};
+    std::deque<uint8_t> active_buckets;
     std::vector<QueuedDataRecord> rec_pool;
+    size_t ip_queue_packets{0};
     size_t ip_queue_bytes{0};
+    uint32_t enqueue_seq{0};
     bool bgp_data_ready{false};
     bool writer_waiting{false};
 };

@@ -22,6 +22,7 @@ DialedLinkStream dial_fallback_direct_tcp(const std::string& host, uint16_t port
                                           bool single_stream_lowat, const StopPipe& stop_pipe,
                                           std::string& error);
 void apply_single_stream_lowat(int fd) noexcept;
+void apply_multi_stream_lowat(int fd) noexcept;
 
 // IPv4 and its IPv4-mapped IPv6 form share an admission counter and ACL.
 bool extract_peer_ip_key(int fd, PeerIpKey& out_key) noexcept;
