@@ -14,13 +14,14 @@
 
 namespace kerlico::nitrogen {
 
-inline constexpr size_t kMaxSlotIpQueuePackets = 1024;
-inline constexpr size_t kMaxSlotIpQueueBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxSlotIpQueuePackets = 2048;
+inline constexpr size_t kMaxSlotIpQueueBytes = 4 * 1024 * 1024;
+inline constexpr size_t kMaxSlotRecPoolEntries = 256;
 inline constexpr size_t kMaxControlQueueFrames = 512;
 inline constexpr size_t kReservedBgpAckControlFrames = 64;
 inline constexpr size_t kMaxTxCoalesceRecords = 32;
-inline constexpr int64_t kSlotWriteCongestedNs = 2'000'000LL;
-inline constexpr size_t kSlotQueueCongestedBytes = 64 * 1024;
+inline constexpr int64_t kSlotWriteCongestedNs = 25'000'000LL;
+inline constexpr size_t kSlotQueueCongestedBytes = 512 * 1024;
 
 struct QueuedControlFrame {
     uint8_t kind{0};
@@ -40,6 +41,7 @@ struct SlotStream {
     uint64_t generation{0};
     uint64_t rel_epoch{0};
     bool single_stream_lowat{false};
+    bool is_data_slot{false};
     CarrierSharing sharing{CarrierSharing::Unknown};
     std::string endpoint_name;
     std::shared_ptr<InboundStream> io;
@@ -67,6 +69,7 @@ struct SlotStream {
     uint32_t srtt_us{0};
     bool replace_sent{false};
 
+    std::atomic<bool> active_in_session{false};
     std::atomic<bool> closed{false};
     std::atomic<bool> draining{false};
     std::atomic<int64_t> active_write_since_ns{0};
@@ -99,6 +102,8 @@ struct SlotStream {
         {
             std::lock_guard<std::mutex> lock(tx_mu);
             was_open = !closed.exchange(true, std::memory_order_acq_rel);
+            rec_pool.clear();
+            rec_pool.shrink_to_fit();
         }
         if (was_open) {
             if (io) io->abort();
@@ -107,58 +112,80 @@ struct SlotStream {
     }
 
     bool enqueue_control(uint8_t kind, std::span<const uint8_t> body) {
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed)) return false;
-        if (kind == kRecordBgpAck && body.size() == 8) {
-            const uint64_t new_ack = read_be64(body.data());
-            for (auto& existing : ctrl_queue) {
-                if (existing.kind == kRecordBgpAck && existing.body.size() == 8) {
-                    if (new_ack > read_be64(existing.body.data())) {
-                        write_be64(existing.body.data(), new_ack);
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lock(tx_mu);
+            if (closed.load(std::memory_order_relaxed)) return false;
+            if (kind == kRecordBgpAck && body.size() == 8) {
+                const uint64_t new_ack = read_be64(body.data());
+                bool coalesced = false;
+                for (auto& existing : ctrl_queue) {
+                    if (existing.kind == kRecordBgpAck && existing.body.size() == 8) {
+                        if (new_ack > read_be64(existing.body.data())) {
+                            write_be64(existing.body.data(), new_ack);
+                        }
+                        coalesced = true;
+                        break;
                     }
-                    tx_cv.notify_one();
+                }
+                if (coalesced) {
+                    wake = writer_waiting;
+                    if (wake) tx_cv.notify_one();
                     return true;
                 }
-            }
-            if (ctrl_queue.size() >= kMaxControlQueueFrames + kReservedBgpAckControlFrames) {
+                if (ctrl_queue.size() >= kMaxControlQueueFrames + kReservedBgpAckControlFrames) {
+                    return false;
+                }
+            } else if (ctrl_queue.size() >= kMaxControlQueueFrames) {
                 return false;
             }
-        } else if (ctrl_queue.size() >= kMaxControlQueueFrames) {
-            return false;
+            QueuedControlFrame f;
+            f.kind = kind;
+            f.body.assign(body.begin(), body.end());
+            ctrl_queue.push_back(std::move(f));
+            wake = writer_waiting;
         }
-        QueuedControlFrame f;
-        f.kind = kind;
-        f.body.assign(body.begin(), body.end());
-        ctrl_queue.push_back(std::move(f));
-        tx_cv.notify_one();
+        if (wake) tx_cv.notify_one();
         return true;
     }
 
     void notify_bgp_tx() noexcept {
         last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed)) return;
-        bgp_data_ready = true;
-        tx_cv.notify_one();
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lock(tx_mu);
+            if (closed.load(std::memory_order_relaxed)) return;
+            bgp_data_ready = true;
+            wake = writer_waiting;
+        }
+        if (wake) tx_cv.notify_one();
     }
 
     bool enqueue_data_record(uint8_t kind, std::span<const uint8_t> body) {
-        std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed)) {
-            return false;
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lock(tx_mu);
+            if (closed.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            if (ip_queue.size() >= kMaxSlotIpQueuePackets ||
+                ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
+                return false;
+            }
+            QueuedDataRecord rec;
+            if (!rec_pool.empty()) {
+                rec = std::move(rec_pool.back());
+                rec_pool.pop_back();
+            }
+            rec.kind = kind;
+            rec.body.assign(body.begin(), body.end());
+            ip_queue.push_back(std::move(rec));
+            ip_queue_bytes += body.size();
+            atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
+            last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
+            wake = writer_waiting;
         }
-        if (ip_queue.size() >= kMaxSlotIpQueuePackets ||
-            ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
-            return false;
-        }
-        QueuedDataRecord rec;
-        rec.kind = kind;
-        rec.body.assign(body.begin(), body.end());
-        ip_queue.push_back(std::move(rec));
-        ip_queue_bytes += body.size();
-        atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
-        last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
-        tx_cv.notify_one();
+        if (wake) tx_cv.notify_one();
         return true;
     }
 
@@ -190,16 +217,30 @@ struct SlotStream {
                    std::optional<QueuedControlFrame>& ctrl,
                    std::vector<QueuedDataRecord>& data_batch) {
         ctrl.reset();
-        data_batch.clear();
         std::unique_lock lock(tx_mu);
+        // Recycle previous batch buffers back into the bounded free pool to avoid per-packet malloc.
+        if (!data_batch.empty()) {
+            for (auto& old_rec : data_batch) {
+                if (rec_pool.size() < kMaxSlotRecPoolEntries && old_rec.body.capacity() <= 4096) {
+                    old_rec.body.clear();
+                    rec_pool.push_back(std::move(old_rec));
+                }
+            }
+            data_batch.clear();
+        }
         auto shutting_down = [&] {
             return closed.load(std::memory_order_relaxed) ||
                    stopped.load(std::memory_order_relaxed);
         };
-        tx_cv.wait(lock, [&] {
+        auto has_work = [&] {
             return shutting_down() || !ctrl_queue.empty() ||
                    (slot == 0 && bgp_data_ready) || !ip_queue.empty();
-        });
+        };
+        if (!has_work()) {
+            writer_waiting = true;
+            tx_cv.wait(lock, has_work);
+            writer_waiting = false;
+        }
         if (shutting_down()) return Work::Closed;
         if (!ctrl_queue.empty()) {
             ctrl = std::move(ctrl_queue.front());
@@ -258,8 +299,10 @@ private:
     std::condition_variable tx_cv;
     std::deque<QueuedControlFrame> ctrl_queue;
     std::deque<QueuedDataRecord> ip_queue;
+    std::vector<QueuedDataRecord> rec_pool;
     size_t ip_queue_bytes{0};
     bool bgp_data_ready{false};
+    bool writer_waiting{false};
 };
 
 }  // namespace kerlico::nitrogen

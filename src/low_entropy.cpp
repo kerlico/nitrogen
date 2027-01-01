@@ -10,6 +10,9 @@
 #if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #define KERLICO_NITROGEN_NEON_LE 1
 #include <arm_neon.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define KERLICO_NITROGEN_X86_SSSE3 1
+#include <tmmintrin.h>
 #endif
 
 namespace kerlico::nitrogen {
@@ -194,7 +197,7 @@ void derive_psk_alphabet(std::span<const uint8_t, 32> psk,
     OPENSSL_cleanse(stream, sizeof(stream));
 }
 
-#if defined(KERLICO_NITROGEN_NEON_LE)
+#if defined(KERLICO_NITROGEN_NEON_LE) || defined(KERLICO_NITROGEN_X86_SSSE3)
 struct SpliceMasks {
     alignas(16) uint8_t keep_lo[17][16]{};
     alignas(16) uint8_t eq_pos[17][16]{};
@@ -212,6 +215,136 @@ consteval SpliceMasks make_splice_masks() {
 }
 
 inline constexpr SpliceMasks kSpliceMasks = make_splice_masks();
+#endif
+
+#if defined(KERLICO_NITROGEN_X86_SSSE3)
+bool cpu_has_ssse3() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("ssse3") != 0;
+    }();
+    return supported;
+}
+
+__attribute__((target("ssse3")))
+void encode_groups_ssse3(const LowEntropyTable& tbl,
+                         uint64_t frame_seq,
+                         size_t start_group,
+                         const uint8_t* __restrict raw_in,
+                         size_t groups,
+                         uint8_t* __restrict wire_out) noexcept {
+    const __m128i t0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 0));
+    const __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 16));
+    const __m128i t2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 32));
+    const __m128i t3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 48));
+    const __m128i t4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 64));
+    const __m128i t5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 80));
+    const __m128i t6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 96));
+    const __m128i t7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 112));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+
+    for (size_t g = 0; g < groups; ++g) {
+        const uint8_t* s = raw_in + g * kLowEntropyRawGroupBytes;
+        uint8_t* d = wire_out + g * kLowEntropyWireGroupBytes;
+        const uint8_t p = tbl.raw_pos_at(frame_seq, start_group + g);
+
+        const uint64_t u0 = unpack_56_to_8x7(s);
+        const uint64_t u1 = unpack_56_to_8x7(s + 7);
+        const __m128i idx = _mm_set_epi64x(static_cast<long long>(u1), static_cast<long long>(u0));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(idx, 4), mask0f);
+
+        __m128i enc16 = _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_setzero_si128()), _mm_shuffle_epi8(t0, idx));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(1)), _mm_shuffle_epi8(t1, idx)));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(2)), _mm_shuffle_epi8(t2, idx)));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(3)), _mm_shuffle_epi8(t3, idx)));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(4)), _mm_shuffle_epi8(t4, idx)));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(5)), _mm_shuffle_epi8(t5, idx)));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(6)), _mm_shuffle_epi8(t6, idx)));
+        enc16 = _mm_or_si128(enc16, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(7)), _mm_shuffle_epi8(t7, idx)));
+
+        const __m128i shifted = _mm_slli_si128(enc16, 1);
+        const __m128i keep_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.keep_lo[p]));
+        const __m128i eq_pos = _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.eq_pos[p]));
+        const __m128i v_raw = _mm_set1_epi8(static_cast<char>(s[14]));
+
+        __m128i out_lo = _mm_or_si128(_mm_and_si128(keep_lo, enc16), _mm_andnot_si128(keep_lo, shifted));
+        out_lo = _mm_or_si128(_mm_and_si128(eq_pos, v_raw), _mm_andnot_si128(eq_pos, out_lo));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d), out_lo);
+        const uint8_t e15 = static_cast<uint8_t>(_mm_extract_epi16(enc16, 7) >> 8);
+        d[16] = (p == 16) ? s[14] : e15;
+    }
+}
+
+__attribute__((target("ssse3")))
+bool decode_groups_ssse3(const LowEntropyTable& tbl,
+                         uint64_t frame_seq,
+                         size_t start_group,
+                         const uint8_t* wire_in,
+                         size_t groups,
+                         uint8_t* raw_out) noexcept {
+    const uint8_t* dtab = tbl.dec_tagged.data();
+    const __m128i dt0  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 0));
+    const __m128i dt1  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 16));
+    const __m128i dt2  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 32));
+    const __m128i dt3  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 48));
+    const __m128i dt4  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 64));
+    const __m128i dt5  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 80));
+    const __m128i dt6  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 96));
+    const __m128i dt7  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 112));
+    const __m128i dt8  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 128));
+    const __m128i dt9  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 144));
+    const __m128i dt10 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 160));
+    const __m128i dt11 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 176));
+    const __m128i dt12 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 192));
+    const __m128i dt13 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 208));
+    const __m128i dt14 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 224));
+    const __m128i dt15 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 240));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i mask7f = _mm_set1_epi8(0x7F);
+
+    for (size_t g = 0; g < groups; ++g) {
+        const uint8_t* s = wire_in + g * kLowEntropyWireGroupBytes;
+        uint8_t* d = raw_out + g * kLowEntropyRawGroupBytes;
+        const uint8_t p = tbl.raw_pos_at(frame_seq, start_group + g);
+        const uint8_t raw14 = s[p];
+
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 1));
+        const __m128i keep_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.keep_lo[p]));
+        const __m128i enc16 = _mm_or_si128(_mm_and_si128(keep_lo, v0), _mm_andnot_si128(keep_lo, v1));
+
+        const __m128i lo = _mm_and_si128(enc16, mask0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(enc16, 4), mask0f);
+
+        __m128i tagged = _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_setzero_si128()), _mm_shuffle_epi8(dt0, lo));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(1)),  _mm_shuffle_epi8(dt1, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(2)),  _mm_shuffle_epi8(dt2, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(3)),  _mm_shuffle_epi8(dt3, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(4)),  _mm_shuffle_epi8(dt4, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(5)),  _mm_shuffle_epi8(dt5, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(6)),  _mm_shuffle_epi8(dt6, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(7)),  _mm_shuffle_epi8(dt7, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(8)),  _mm_shuffle_epi8(dt8, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(9)),  _mm_shuffle_epi8(dt9, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(10)), _mm_shuffle_epi8(dt10, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(11)), _mm_shuffle_epi8(dt11, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(12)), _mm_shuffle_epi8(dt12, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(13)), _mm_shuffle_epi8(dt13, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(14)), _mm_shuffle_epi8(dt14, lo)));
+        tagged = _mm_or_si128(tagged, _mm_and_si128(_mm_cmpeq_epi8(hi, _mm_set1_epi8(15)), _mm_shuffle_epi8(dt15, lo)));
+
+        if (_mm_movemask_epi8(tagged) != 0xFFFF) {
+            return false;
+        }
+        const __m128i vals = _mm_and_si128(tagged, mask7f);
+        const uint64_t w0 = static_cast<uint64_t>(_mm_cvtsi128_si64(vals));
+        const uint64_t w1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(vals, 8)));
+        pack_8x7_to_56(w0, d);
+        pack_8x7_to_56(w1, d + 7);
+        d[14] = raw14;
+    }
+    return true;
+}
 #endif
 
 inline uint64_t unpack_56_to_8x7(const uint8_t* __restrict p) noexcept {
@@ -384,6 +517,12 @@ void LowEntropyTable::encode_groups(uint64_t frame_seq,
         vst1q_u8(d, out_lo);
         d[16] = (p == 16) ? s[14] : vgetq_lane_u8(enc16, 15);
     }
+#elif defined(KERLICO_NITROGEN_X86_SSSE3)
+    if (cpu_has_ssse3()) {
+        encode_groups_ssse3(*this, frame_seq, start_group, raw_in, groups, wire_out);
+        return;
+    }
+    encode_groups_scalar(frame_seq, start_group, raw_in, groups, wire_out);
 #else
     encode_groups_scalar(frame_seq, start_group, raw_in, groups, wire_out);
 #endif
@@ -465,6 +604,11 @@ bool LowEntropyTable::decode_groups(uint64_t frame_seq,
         d[14] = raw14;
     }
     return true;
+#elif defined(KERLICO_NITROGEN_X86_SSSE3)
+    if (cpu_has_ssse3()) {
+        return decode_groups_ssse3(*this, frame_seq, start_group, wire_in, groups, raw_out);
+    }
+    return decode_groups_scalar(frame_seq, start_group, wire_in, groups, raw_out);
 #else
     return decode_groups_scalar(frame_seq, start_group, wire_in, groups, raw_out);
 #endif
@@ -473,3 +617,4 @@ bool LowEntropyTable::decode_groups(uint64_t frame_seq,
 }  // namespace kerlico::nitrogen
 
 #undef KERLICO_NITROGEN_NEON_LE
+#undef KERLICO_NITROGEN_X86_SSSE3

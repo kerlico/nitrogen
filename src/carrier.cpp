@@ -906,9 +906,6 @@ CarrierSession::~CarrierSession() {
     if (!rx_plain_scratch_.empty()) {
         OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
     }
-    for (auto& rec : rx_unpacked_queue_) {
-        if (!rec.body.empty()) OPENSSL_cleanse(rec.body.data(), rec.body.size());
-    }
 }
 
 CarrierSession::CarrierSession(CarrierSession&& other) noexcept {
@@ -934,11 +931,16 @@ CarrierSession& CarrierSession::operator=(CarrierSession&& other) noexcept {
     pending_tx_offset_ = other.pending_tx_offset_;
     rx_stream_buf_ = std::move(other.rx_stream_buf_);
     rx_stream_head_ = other.rx_stream_head_;
+    rx_stream_tail_ = other.rx_stream_tail_;
     rx_raw_scratch_ = std::move(other.rx_raw_scratch_);
     rx_plain_scratch_ = std::move(other.rx_plain_scratch_);
-    rx_unpacked_queue_ = std::move(other.rx_unpacked_queue_);
+    rx_plain_pos_ = other.rx_plain_pos_;
+    rx_plain_len_ = other.rx_plain_len_;
     other.pending_tx_offset_ = 0;
     other.rx_stream_head_ = 0;
+    other.rx_stream_tail_ = 0;
+    other.rx_plain_pos_ = 0;
+    other.rx_plain_len_ = 0;
     other.rx_failed_ = false;
     other.pending_unacked_retry_ = false;
     return *this;
@@ -962,13 +964,14 @@ void CarrierSession::adopt(CarrierHandshakeOutput&& hs) noexcept {
     pending_tx_offset_ = 0;
     if (!rx_stream_buf_.empty()) {
         OPENSSL_cleanse(rx_stream_buf_.data(), rx_stream_buf_.size());
-        rx_stream_buf_.clear();
     }
     rx_stream_head_ = 0;
-    for (auto& rec : rx_unpacked_queue_) {
-        if (!rec.body.empty()) OPENSSL_cleanse(rec.body.data(), rec.body.size());
+    rx_stream_tail_ = 0;
+    if (!rx_plain_scratch_.empty()) {
+        OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
     }
-    rx_unpacked_queue_.clear();
+    rx_plain_pos_ = 0;
+    rx_plain_len_ = 0;
 }
 
 bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
@@ -1039,11 +1042,8 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
     }
 
     const size_t raw_frame_len = kFrameOverhead + plain_len;
-    tx_raw_scratch_.resize(raw_frame_len);
     const uint64_t frame_seq = tx_.counter();
     if (frame_seq >= kCarrierHardFrameLimit) {
-        OPENSSL_cleanse(tx_plain_scratch_.data(), tx_plain_scratch_.size());
-        OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
         error = "carrier AEAD seal failed or frame budget exhausted";
         return false;
     }
@@ -1051,21 +1051,22 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
                            ((static_cast<uint32_t>(outer_suffix_len) & 0x3Fu) << 15) |
                            (kDataHdrCheckBits << 21);
     const uint32_t masked_hdr24 = hdr24 ^ tx_.consume_header_mask24();
-    write_be24(tx_raw_scratch_.data(), masked_hdr24);
-
-    const std::span<const uint8_t, kCarrierHeaderBytes> ad(tx_raw_scratch_.data(),
-                                                           kCarrierHeaderBytes);
-    const bool sealed = tx_.seal(ad, tx_plain_scratch_,
-                                 std::span<uint8_t>(tx_raw_scratch_.data() + kCarrierHeaderBytes,
-                                                    plain_len + kCarrierTagBytes));
-    OPENSSL_cleanse(tx_plain_scratch_.data(), tx_plain_scratch_.size());
-    if (!sealed) {
-        OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
-        error = "carrier AEAD seal failed or frame budget exhausted";
-        return false;
-    }
 
     if (tx_.low_entropy()) {
+        tx_raw_scratch_.resize(raw_frame_len);
+        write_be24(tx_raw_scratch_.data(), masked_hdr24);
+
+        const std::span<const uint8_t, kCarrierHeaderBytes> ad(tx_raw_scratch_.data(),
+                                                               kCarrierHeaderBytes);
+        const bool sealed = tx_.seal(
+            ad, tx_plain_scratch_,
+            std::span<uint8_t>(tx_raw_scratch_.data() + kCarrierHeaderBytes,
+                               plain_len + kCarrierTagBytes));
+        if (!sealed) {
+            error = "carrier AEAD seal failed or frame budget exhausted";
+            return false;
+        }
+
         const size_t groups = raw_frame_len / kLowEntropyRawGroupBytes;
         const size_t body_wire_len = groups * kLowEntropyWireGroupBytes;
         wire_out.resize(body_wire_len + outer_suffix_len);
@@ -1075,12 +1076,23 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
         }
     } else {
         wire_out.resize(raw_frame_len + outer_suffix_len);
-        std::memcpy(wire_out.data(), tx_raw_scratch_.data(), raw_frame_len);
+        write_be24(wire_out.data(), masked_hdr24);
+
+        const std::span<const uint8_t, kCarrierHeaderBytes> ad(wire_out.data(),
+                                                               kCarrierHeaderBytes);
+        const bool sealed = tx_.seal(
+            ad, tx_plain_scratch_,
+            std::span<uint8_t>(wire_out.data() + kCarrierHeaderBytes,
+                               plain_len + kCarrierTagBytes));
+        if (!sealed) {
+            wire_out.clear();
+            error = "carrier AEAD seal failed or frame budget exhausted";
+            return false;
+        }
         if (outer_suffix_len > 0) {
             fast_random_bytes(wire_out.data() + raw_frame_len, outer_suffix_len);
         }
     }
-    OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
     return true;
 }
 
@@ -1109,10 +1121,7 @@ CarrierWriteStatus CarrierSession::flush_pending_tx(InboundStream& io,
             return CarrierWriteStatus::Error;
         }
     }
-    if (!pending_tx_wire_.empty()) {
-        OPENSSL_cleanse(pending_tx_wire_.data(), pending_tx_wire_.size());
-        pending_tx_wire_.clear();
-    }
+    pending_tx_wire_.clear();
     pending_tx_offset_ = 0;
     pending_unacked_retry_ = false;
     if (wire_bytes_out != nullptr) *wire_bytes_out = written_now;
@@ -1191,6 +1200,7 @@ bool CarrierSession::fail_rx_permanently(std::string& error, const char* reason)
         rx_stream_buf_.clear();
     }
     rx_stream_head_ = 0;
+    rx_stream_tail_ = 0;
     if (!rx_raw_scratch_.empty()) {
         OPENSSL_cleanse(rx_raw_scratch_.data(), rx_raw_scratch_.size());
         rx_raw_scratch_.clear();
@@ -1199,66 +1209,92 @@ bool CarrierSession::fail_rx_permanently(std::string& error, const char* reason)
         OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
         rx_plain_scratch_.clear();
     }
-    for (auto& rec : rx_unpacked_queue_) {
-        if (!rec.body.empty()) OPENSSL_cleanse(rec.body.data(), rec.body.size());
-    }
-    rx_unpacked_queue_.clear();
+    rx_plain_pos_ = 0;
+    rx_plain_len_ = 0;
     error = reason;
     return false;
 }
 
 bool CarrierSession::fill_rx_bytes(InboundStream& io, size_t needed, std::string& error) {
-    if (rx_stream_buf_.size() - rx_stream_head_ >= needed) return true;
-    if (rx_stream_head_ > 0) {
-        const size_t avail = rx_stream_buf_.size() - rx_stream_head_;
-        if (avail > 0) {
-            std::memmove(rx_stream_buf_.data(), rx_stream_buf_.data() + rx_stream_head_, avail);
-        }
-        rx_stream_buf_.resize(avail);
-        rx_stream_head_ = 0;
+    if (rx_stream_tail_ - rx_stream_head_ >= needed) return true;
+
+    const size_t min_cap = std::max(kRxStreamBufCapacity, needed);
+    if (rx_stream_buf_.size() < min_cap) {
+        rx_stream_buf_.resize(min_cap);
     }
 
-    uint8_t tmp[16384];
-    while (rx_stream_buf_.size() < needed) {
+    if (rx_stream_head_ > 0) {
+        const size_t avail = rx_stream_tail_ - rx_stream_head_;
+        if (avail == 0) {
+            rx_stream_head_ = 0;
+            rx_stream_tail_ = 0;
+        } else if (rx_stream_buf_.size() - rx_stream_head_ < needed) {
+            std::memmove(rx_stream_buf_.data(), rx_stream_buf_.data() + rx_stream_head_, avail);
+            rx_stream_head_ = 0;
+            rx_stream_tail_ = avail;
+        }
+    }
+
+    while (rx_stream_tail_ - rx_stream_head_ < needed) {
+        const size_t room = rx_stream_buf_.size() - rx_stream_tail_;
         try {
-            const size_t r = io.read(tmp, sizeof(tmp));
+            const size_t r = io.read(rx_stream_buf_.data() + rx_stream_tail_, room);
             if (r == 0) {
-                OPENSSL_cleanse(tmp, sizeof(tmp));
                 error = "carrier stream EOF";
                 return false;
             }
-            rx_stream_buf_.insert(rx_stream_buf_.end(), tmp, tmp + r);
+            rx_stream_tail_ += r;
         } catch (const OpenError& e) {
             if (e.kind == OpenError::Kind::Again) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            OPENSSL_cleanse(tmp, sizeof(tmp));
             error = "carrier stream read failed";
             return false;
         }
     }
-    OPENSSL_cleanse(tmp, sizeof(tmp));
     return true;
 }
 
-bool CarrierSession::receive_record(InboundStream& io,
-                                    uint8_t& kind_out,
-                                    std::vector<uint8_t>& body_out,
-                                    size_t* wire_bytes_out,
-                                    std::string& error) {
+bool CarrierSession::pop_next_plain_record(uint8_t& kind_out,
+                                           std::span<const uint8_t>& body_out,
+                                           std::string& error) noexcept {
+    if (rx_plain_pos_ >= rx_plain_len_) return false;
+    const uint8_t k = rx_plain_scratch_[rx_plain_pos_];
+    if (k == kRecordPadEnd) {
+        rx_plain_pos_ = rx_plain_len_;
+        return false;
+    }
+    if (rx_plain_pos_ + 3 > rx_plain_len_) {
+        return fail_rx_permanently(error, "truncated logical sub-record header");
+    }
+    const size_t blen = read_be16(rx_plain_scratch_.data() + rx_plain_pos_ + 1);
+    rx_plain_pos_ += 3;
+    if (rx_plain_pos_ + blen > rx_plain_len_) {
+        return fail_rx_permanently(error, "truncated logical sub-record body");
+    }
+    kind_out = k;
+    body_out = std::span<const uint8_t>(rx_plain_scratch_.data() + rx_plain_pos_, blen);
+    rx_plain_pos_ += blen;
+    if (rx_plain_pos_ < rx_plain_len_ && rx_plain_scratch_[rx_plain_pos_] == kRecordPadEnd) {
+        rx_plain_pos_ = rx_plain_len_;
+    }
+    return true;
+}
+
+bool CarrierSession::receive_record_view(InboundStream& io,
+                                         uint8_t& kind_out,
+                                         std::span<const uint8_t>& body_out,
+                                         size_t* wire_bytes_out,
+                                         std::string& error) {
     if (wire_bytes_out != nullptr) *wire_bytes_out = 0;
     if (rx_failed_) {
         error = "carrier receive stream permanently failed";
         return false;
     }
 
-    if (!rx_unpacked_queue_.empty()) {
-        DecodedLogicalRecord front = std::move(rx_unpacked_queue_.front());
-        rx_unpacked_queue_.pop_front();
-        kind_out = front.kind;
-        body_out = std::move(front.body);
-        return true;
+    if (rx_plain_pos_ < rx_plain_len_) {
+        return pop_next_plain_record(kind_out, body_out, error);
     }
 
     const uint64_t frame_seq = rx_.counter();
@@ -1271,18 +1307,17 @@ bool CarrierSession::receive_record(InboundStream& io,
     size_t outer_suffix_len = 0;
     size_t wire_frame_len = 0;
     size_t raw_frame_len = 0;
+    const uint8_t* raw_frame_ptr = nullptr;
 
     if (rx_.low_entropy()) {
         if (!fill_rx_bytes(io, kLowEntropyWireGroupBytes, error)) return false;
         uint8_t first_raw[kLowEntropyRawGroupBytes];
         if (!rx_.codec().decode_groups(frame_seq, 0, rx_stream_buf_.data() + rx_stream_head_, 1,
                                        first_raw)) {
-            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             return fail_rx_permanently(error, "invalid low-entropy wire symbol");
         }
         const uint32_t hdr24 = read_be24(first_raw) ^ rx_.peek_header_mask24();
         if (((hdr24 >> 21) & 0x07u) != kDataHdrCheckBits) {
-            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             return fail_rx_permanently(error, "invalid carrier frame header check");
         }
         plain_len = static_cast<size_t>(hdr24 & 0x7FFFu);
@@ -1291,20 +1326,17 @@ bool CarrierSession::receive_record(InboundStream& io,
         if (plain_len < kCarrierMinPlaintextBytes || plain_len > kCarrierMaxPlaintextBytes ||
             outer_suffix_len > kCarrierMaxOuterSuffixBytes ||
             (raw_frame_len % kLowEntropyRawGroupBytes) != 0) {
-            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             return fail_rx_permanently(error, "invalid decoded frame length");
         }
         const size_t groups = raw_frame_len / kLowEntropyRawGroupBytes;
         const size_t body_wire_len = groups * kLowEntropyWireGroupBytes;
         wire_frame_len = body_wire_len + outer_suffix_len;
         if (!fill_rx_bytes(io, wire_frame_len, error)) {
-            OPENSSL_cleanse(first_raw, sizeof(first_raw));
             return false;
         }
 
         rx_raw_scratch_.resize(raw_frame_len);
         std::memcpy(rx_raw_scratch_.data(), first_raw, kLowEntropyRawGroupBytes);
-        OPENSSL_cleanse(first_raw, sizeof(first_raw));
         if (groups > 1 &&
             !rx_.codec().decode_groups(
                 frame_seq, 1,
@@ -1312,6 +1344,7 @@ bool CarrierSession::receive_record(InboundStream& io,
                 rx_raw_scratch_.data() + kLowEntropyRawGroupBytes)) {
             return fail_rx_permanently(error, "invalid low-entropy payload symbol");
         }
+        raw_frame_ptr = rx_raw_scratch_.data();
     } else {
         if (!fill_rx_bytes(io, kCarrierHeaderBytes, error)) return false;
         const uint32_t hdr24 =
@@ -1328,26 +1361,24 @@ bool CarrierSession::receive_record(InboundStream& io,
         raw_frame_len = plain_len + kFrameOverhead;
         wire_frame_len = raw_frame_len + outer_suffix_len;
         if (!fill_rx_bytes(io, wire_frame_len, error)) return false;
-        rx_raw_scratch_.assign(rx_stream_buf_.data() + rx_stream_head_,
-                               rx_stream_buf_.data() + rx_stream_head_ + raw_frame_len);
+        raw_frame_ptr = rx_stream_buf_.data() + rx_stream_head_;
     }
 
-    rx_stream_head_ += wire_frame_len;
-    if (rx_stream_head_ == rx_stream_buf_.size()) {
-        rx_stream_buf_.clear();
-        rx_stream_head_ = 0;
-    }
     (void)rx_.consume_header_mask24();
 
     rx_plain_scratch_.resize(plain_len);
-    const std::span<const uint8_t, kCarrierHeaderBytes> ad(rx_raw_scratch_.data(),
-                                                           kCarrierHeaderBytes);
+    const std::span<const uint8_t, kCarrierHeaderBytes> ad(raw_frame_ptr, kCarrierHeaderBytes);
     const bool opened = rx_.open(
         ad,
-        std::span<const uint8_t>(rx_raw_scratch_.data() + kCarrierHeaderBytes,
-                                 plain_len + kCarrierTagBytes),
+        std::span<const uint8_t>(raw_frame_ptr + kCarrierHeaderBytes, plain_len + kCarrierTagBytes),
         rx_plain_scratch_);
-    OPENSSL_cleanse(rx_raw_scratch_.data(), rx_raw_scratch_.size());
+
+    rx_stream_head_ += wire_frame_len;
+    if (rx_stream_head_ == rx_stream_tail_) {
+        rx_stream_head_ = 0;
+        rx_stream_tail_ = 0;
+    }
+
     if (!opened) {
         return fail_rx_permanently(error, "carrier AEAD authentication failed");
     }
@@ -1355,7 +1386,10 @@ bool CarrierSession::receive_record(InboundStream& io,
     last_rx_authenticated_ns_.store(steady_now_ns(), std::memory_order_relaxed);
     if (wire_bytes_out != nullptr) *wire_bytes_out = wire_frame_len;
 
+    // Validate all sub-record boundaries upfront before surfacing the first record so a
+    // malformed trailing record fails closed immediately without leaking partial records.
     size_t pos = 0;
+    size_t count = 0;
     while (pos < plain_len) {
         const uint8_t k = rx_plain_scratch_[pos];
         if (k == kRecordPadEnd) {
@@ -1369,22 +1403,29 @@ bool CarrierSession::receive_record(InboundStream& io,
         if (pos + blen > plain_len) {
             return fail_rx_permanently(error, "truncated logical sub-record body");
         }
-        DecodedLogicalRecord rec;
-        rec.kind = k;
-        rec.body.assign(rx_plain_scratch_.data() + pos, rx_plain_scratch_.data() + pos + blen);
-        rx_unpacked_queue_.push_back(std::move(rec));
         pos += blen;
+        ++count;
     }
-    OPENSSL_cleanse(rx_plain_scratch_.data(), rx_plain_scratch_.size());
 
-    if (rx_unpacked_queue_.empty()) {
+    if (count == 0) {
         return fail_rx_permanently(error, "batch frame contained zero logical records");
     }
 
-    DecodedLogicalRecord first = std::move(rx_unpacked_queue_.front());
-    rx_unpacked_queue_.pop_front();
-    kind_out = first.kind;
-    body_out = std::move(first.body);
+    rx_plain_pos_ = 0;
+    rx_plain_len_ = pos;
+    return pop_next_plain_record(kind_out, body_out, error);
+}
+
+bool CarrierSession::receive_record(InboundStream& io,
+                                    uint8_t& kind_out,
+                                    std::vector<uint8_t>& body_out,
+                                    size_t* wire_bytes_out,
+                                    std::string& error) {
+    std::span<const uint8_t> view;
+    if (!receive_record_view(io, kind_out, view, wire_bytes_out, error)) {
+        return false;
+    }
+    body_out.assign(view.begin(), view.end());
     return true;
 }
 

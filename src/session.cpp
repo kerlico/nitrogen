@@ -105,7 +105,8 @@ public:
           cfg_(cfg),
           uplink_bytes_counter_(stats.counter_handle("link>>>" + spec.name + ">>>traffic>>>uplink")),
           downlink_bytes_counter_(
-              stats.counter_handle("link>>>" + spec.name + ">>>traffic>>>downlink")) {
+              stats.counter_handle("link>>>" + spec.name + ">>>traffic>>>downlink")),
+          fast_mtu_(cfg.mtu) {
         uint64_t keys[2]{};
         (void)RAND_bytes(reinterpret_cast<uint8_t*>(keys), sizeof(keys));
         hash_k0_ = keys[0];
@@ -189,64 +190,85 @@ public:
     bool send_ip_packet(std::span<const uint8_t> ip_packet, uint32_t flow_hash) override {
         if (stopped_.load(std::memory_order_acquire)) return false;
 
-        bool use_rel_tx = false;
-        uint64_t cur_rel_epoch = 0;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!has_session_ || !metrics_.data_ready) return false;
-            if (validate_ip_packet(ip_packet, negotiated_mtu_) == 0) return false;
-            use_rel_tx = negotiated_reliability_ && cfg_.reliability.enabled;
-            cur_rel_epoch = active_rel_epoch_;
-        }
+        auto tbl = load_fast_table();
+        if (!tbl || !tbl->has_session || !tbl->data_ready) return false;
+        if (validate_ip_packet(ip_packet, tbl->mtu) == 0) return false;
 
         const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
-        if (use_rel_tx && rel_sender_) {
+        if (tbl->use_rel_tx && rel_sender_) {
             const uint32_t sig32 = static_cast<uint32_t>(sig ^ (sig >> 32)) | 1u;
-            return rel_sender_->send_packet(ip_packet, sig32, cur_rel_epoch);
+            return rel_sender_->send_packet(ip_packet, sig32, tbl->rel_epoch);
         }
 
-        auto target = select_target_slot(sig, /*stripe_ordinal=*/0,
-                                         /*prefer_diverse_carrier=*/false);
+        std::shared_ptr<SlotStream> target;
+        if (tbl->negotiated_count == 0) {
+            target = tbl->slots[0];
+        } else {
+            const uint32_t usable_mask = tbl->usable_mask;
+            if (usable_mask == 0) return false;
+            const uint8_t idx = (std::popcount(usable_mask) == 1)
+                                    ? static_cast<uint8_t>(std::countr_zero(usable_mask))
+                                    : flow_cache_.pick_slot(sig, usable_mask);
+            if (idx < 1 || idx > tbl->negotiated_count) return false;
+            target = tbl->slots[idx];
+        }
         if (!target) return false;
         if (target->enqueue_ip(ip_packet)) {
             return true;
         }
-        std::shared_ptr<SlotStream> fallback;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (has_session_) {
-                if (negotiated_count_ == 0) {
-                    if (slots_[0] && slots_[0] != target &&
-                        !slots_[0]->closed.load(std::memory_order_relaxed)) {
-                        fallback = slots_[0];
+        // Only migrate to another slot if `target` concurrently closed. When the assigned
+        // slot is live and its TX queue is full, tail-drop rather than spilling packets onto
+        // a different TCP carrier stream (which causes severe inner-TCP reordering).
+        if (target->closed.load(std::memory_order_acquire) && tbl->negotiated_count > 0) {
+            for (uint8_t s = 1; s <= tbl->negotiated_count; ++s) {
+                const auto& cand = tbl->slots[s];
+                if (cand && cand != target &&
+                    !cand->closed.load(std::memory_order_relaxed) &&
+                    !cand->draining.load(std::memory_order_relaxed)) {
+                    if (cand->enqueue_ip(ip_packet)) {
+                        return true;
                     }
-                } else {
-                    for (uint8_t s = 1; s <= negotiated_count_; ++s) {
-                        if (slots_[s] && slots_[s] != target &&
-                            !slots_[s]->closed.load(std::memory_order_relaxed) &&
-                            !slots_[s]->draining.load(std::memory_order_relaxed)) {
-                            fallback = slots_[s];
-                            break;
-                        }
-                    }
+                    break;
                 }
             }
-        }
-        if (fallback && fallback->enqueue_ip(ip_packet)) {
-            return true;
         }
         tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
     uint16_t effective_mtu() const override {
-        std::lock_guard<std::mutex> lock(mu_);
-        return has_session_ ? negotiated_mtu_ : cfg_.mtu;
+        return fast_mtu_.load(std::memory_order_relaxed);
+    }
+
+    bool fast_data_ready() const noexcept override {
+        return fast_data_ready_.load(std::memory_order_acquire);
+    }
+
+    bool fast_congested() const noexcept override {
+        auto tbl = load_fast_table();
+        if (!tbl || !tbl->has_session || !tbl->data_ready) return false;
+        const int64_t now = now_ns();
+        if (tbl->negotiated_count == 0) {
+            return tbl->slots[0] ? tbl->slots[0]->is_congested(now) : true;
+        }
+        bool any_live = false;
+        for (uint8_t s = 1; s <= tbl->negotiated_count; ++s) {
+            const auto& slot = tbl->slots[s];
+            if (slot && !slot->closed.load(std::memory_order_relaxed)) {
+                any_live = true;
+                if (!slot->is_congested(now)) {
+                    return false;
+                }
+            }
+        }
+        return any_live;
     }
 
     void set_packet_sink(PacketSinkFn sink) override {
+        auto wrapped = sink ? std::make_shared<const PacketSinkFn>(std::move(sink)) : nullptr;
         std::lock_guard<std::mutex> lock(cb_mu_);
-        packet_sink_ = std::move(sink);
+        packet_sink_ptr_ = std::move(wrapped);
+        packet_sink_gen_.fetch_add(1, std::memory_order_release);
     }
 
     void set_state_callback(StateCallbackFn on_state) override {
@@ -279,6 +301,7 @@ public:
             stopping_ = true;
             for (auto& s : slots_) {
                 if (s) {
+                    s->active_in_session.store(false, std::memory_order_release);
                     active_streams.push_back(s);
                     s.reset();
                 }
@@ -300,6 +323,7 @@ public:
             metrics_.data_ready = false;
             metrics_.active_data_slots = 0;
             pinned_endpoint_.clear();
+            publish_fast_table_locked();
         }
 
         for (auto& s : active_streams) {
@@ -439,14 +463,55 @@ public:
 private:
     // Callback helpers
 
+    struct FastSlotTable {
+        std::array<std::shared_ptr<SlotStream>, kMaxDataSlots + 1> slots{};
+        uint8_t negotiated_count{0};
+        uint16_t mtu{kDefaultLinkMtu};
+        uint32_t usable_mask{0};
+        bool has_session{false};
+        bool data_ready{false};
+        bool use_rel_tx{false};
+        uint64_t rel_epoch{0};
+    };
+
+    std::shared_ptr<const FastSlotTable> load_fast_table() const noexcept {
+        while (fast_table_latch_.test_and_set(std::memory_order_acquire)) {
+        }
+        auto snap = fast_table_;
+        fast_table_latch_.clear(std::memory_order_release);
+        return snap;
+    }
+
+    void publish_fast_table_locked() noexcept {
+        auto next = std::make_shared<FastSlotTable>();
+        next->has_session = has_session_;
+        next->data_ready = has_session_ && metrics_.data_ready;
+        next->negotiated_count = has_session_ ? negotiated_count_ : 0;
+        next->mtu = has_session_ ? negotiated_mtu_ : cfg_.mtu;
+        next->usable_mask = usable_data_slot_mask_locked();
+        next->use_rel_tx = has_session_ && negotiated_reliability_ && cfg_.reliability.enabled;
+        next->rel_epoch = active_rel_epoch_;
+        if (has_session_) {
+            for (uint8_t s = 0; s <= negotiated_count_; ++s) {
+                next->slots[s] = slots_[s];
+            }
+        }
+        fast_mtu_.store(next->mtu, std::memory_order_relaxed);
+        fast_data_ready_.store(next->data_ready, std::memory_order_release);
+        while (fast_table_latch_.test_and_set(std::memory_order_acquire)) {
+        }
+        fast_table_ = std::move(next);
+        fast_table_latch_.clear(std::memory_order_release);
+    }
+
     void fire_packet_sink(std::span<const uint8_t> pkt) {
         if (stopped_.load(std::memory_order_acquire)) return;
-        PacketSinkFn fn;
+        std::shared_ptr<const PacketSinkFn> fn;
         {
             std::lock_guard<std::mutex> lock(cb_mu_);
-            fn = packet_sink_;
+            fn = packet_sink_ptr_;
         }
-        if (fn) fn(pkt);
+        if (fn && *fn) (*fn)(pkt);
     }
 
     void fire_state_callback(const LinkMetrics& snap) {
@@ -655,7 +720,10 @@ private:
         }
 
         if (usable_mask == 0) return nullptr;
-        const uint32_t primary_mask = (uncongested_mask != 0) ? uncongested_mask : usable_mask;
+        // Keep flow-to-slot assignment pinned to `usable_mask` for primary traffic so
+        // transient TX queue occupancy does not flap a TCP flow across carrier streams.
+        const uint32_t primary_mask =
+            (disjoint_group_key != 0 && uncongested_mask != 0) ? uncongested_mask : usable_mask;
         const uint8_t primary_idx = flow_cache_.pick_slot(flow_sig, primary_mask);
         if (primary_idx < 1 || primary_idx > kMaxDataSlots) return nullptr;
 
@@ -1043,6 +1111,8 @@ private:
             recompute_sharing_and_rtt_locked();
         }
 
+        publish_fast_table_locked();
+
         if (metrics_.state != prev_state || metrics_.active_role != prev_role ||
             metrics_.control_up != prev_ctrl || metrics_.data_ready != prev_data ||
             metrics_.active_data_slots != prev_slots) {
@@ -1054,6 +1124,7 @@ private:
                                   std::optional<LinkMetrics>& changed_snap) noexcept {
         for (size_t s = 0; s <= kMaxDataSlots; ++s) {
             if (slots_[s]) {
+                slots_[s]->active_in_session.store(false, std::memory_order_release);
                 const size_t dropped = slots_[s]->discard_leftover_ip();
                 if (dropped > 0) {
                     tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
@@ -1135,6 +1206,7 @@ private:
         st->generation = generation;
         st->rel_epoch = rel_epoch;
         st->single_stream_lowat = single_stream_lowat;
+        st->is_data_slot = single_stream_lowat ? (slot == 0) : (slot >= 1);
         st->sharing = sharing;
         st->endpoint_name = std::move(endpoint_name);
         st->io = std::move(io);
@@ -1413,15 +1485,21 @@ private:
     void run_slot_rx(const std::shared_ptr<SlotStream>& st) {
         std::string err;
         uint8_t kind = 0;
-        std::vector<uint8_t> body;
+        std::span<const uint8_t> body_view;
+        std::shared_ptr<const PacketSinkFn> local_sink;
+        uint64_t local_sink_gen = 0;
 
         while (!stopped_.load(std::memory_order_acquire) &&
                !st->closed.load(std::memory_order_acquire)) {
-            if (!receive_raw_logical_record(*st->io, *st->carrier, kind, body, err)) {
+            size_t wire_bytes = 0;
+            if (!st->carrier->receive_record_view(*st->io, kind, body_view, &wire_bytes, err)) {
                 break;
             }
+            if (wire_bytes > 0) {
+                downlink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+            }
 
-            if (!dispatch_inbound_record(st, kind, body)) {
+            if (!dispatch_inbound_record(st, kind, body_view, local_sink, local_sink_gen)) {
                 break;
             }
 
@@ -1464,7 +1542,9 @@ private:
 
     bool dispatch_inbound_record(const std::shared_ptr<SlotStream>& st,
                                  uint8_t kind,
-                                 const std::vector<uint8_t>& body) {
+                                 std::span<const uint8_t> body,
+                                 std::shared_ptr<const PacketSinkFn>& local_sink,
+                                 uint64_t& local_sink_gen) {
         switch (kind) {
             case kRecordPing: {
                 if (body.size() != 8) return false;
@@ -1573,22 +1653,22 @@ private:
             }
             case kRecordIpv4:
             case kRecordIpv6: {
-                uint16_t cur_mtu = 0;
-                bool allowed_slot = false;
-                {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    if (!has_session_) return false;
-                    // Delayed frames from a retired generation are ignored cleanly.
-                    if (slots_[st->slot] != st) return false;
-                    cur_mtu = negotiated_mtu_;
-                    allowed_slot = (negotiated_count_ == 0)
-                                       ? (st->slot == 0)
-                                       : (st->slot >= 1 && st->slot <= negotiated_count_);
+                if (!st->active_in_session.load(std::memory_order_acquire) || !st->is_data_slot) {
+                    return false;
                 }
-                if (!allowed_slot) return false;
+                const uint16_t cur_mtu = fast_mtu_.load(std::memory_order_relaxed);
                 if (validate_ip_packet(body, cur_mtu) != kind) return false;
                 rx_packets_.fetch_add(1, std::memory_order_relaxed);
-                fire_packet_sink(body);
+                if (stopped_.load(std::memory_order_acquire)) return true;
+                const uint64_t cur_gen = packet_sink_gen_.load(std::memory_order_acquire);
+                if (cur_gen != local_sink_gen) {
+                    std::lock_guard<std::mutex> lock(cb_mu_);
+                    local_sink = packet_sink_ptr_;
+                    local_sink_gen = packet_sink_gen_.load(std::memory_order_relaxed);
+                }
+                if (local_sink && *local_sink) {
+                    (*local_sink)(body);
+                }
                 return true;
             }
             case kRecordRelData:
@@ -1634,6 +1714,7 @@ private:
                 return;
             }
 
+            st->active_in_session.store(false, std::memory_order_release);
             slots_[st->slot].reset();
             slot_replace_requested_[st->slot] = false;
             rescue_or_drop_leftover_locked(st);
@@ -1928,6 +2009,7 @@ private:
                     slot_highest_gen_.fill(0);
                     slot_had_bound_.fill(false);
                     slot_had_bound_[0] = true;
+                    bound_stream->active_in_session.store(true, std::memory_order_release);
                     slots_[0] = bound_stream;
 
                     tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
@@ -1980,6 +2062,10 @@ private:
                     if (slot == 0) {
                         // Fence old slot 0 before validating and snapshotting offsets.
                         fenced_slot0 = std::move(slots_[0]);
+                        if (fenced_slot0) {
+                            fenced_slot0->active_in_session.store(false, std::memory_order_release);
+                            publish_fast_table_locked();
+                        }
                         if (peer_rx_next < tx_base_ || peer_rx_next < tx_acked_ ||
                             peer_rx_next > tx_next_) {
                             impossible_offset = true;
@@ -2055,11 +2141,15 @@ private:
                         return;
                     }
                     std::shared_ptr<SlotStream> prev_slot = std::move(slots_[slot]);
+                    if (prev_slot) {
+                        prev_slot->active_in_session.store(false, std::memory_order_release);
+                    }
                     if (slot_had_bound_[slot]) {
                         slot_rebinds_.fetch_add(1, std::memory_order_relaxed);
                     }
                     slot_had_bound_[slot] = true;
                     slot_highest_gen_[slot] = gen;
+                    bound_stream->active_in_session.store(true, std::memory_order_release);
                     slots_[slot] = bound_stream;
                     if (fenced_slot0) {
                         rescue_or_drop_leftover_locked(fenced_slot0);
@@ -2455,6 +2545,7 @@ private:
             slot_had_bound_.fill(false);
             slot_replace_requested_.fill(false);
             slot_had_bound_[0] = true;
+            bound_stream->active_in_session.store(true, std::memory_order_release);
             slots_[0] = bound_stream;
 
             tx_acked_ = tx_base_ = tx_next_ = tx_sent_ = 0;
@@ -2499,6 +2590,7 @@ private:
                     !slots_[slot]->closed.load(std::memory_order_relaxed)) {
                     draining_incumbent = slots_[slot];
                     draining_incumbent->draining.store(true, std::memory_order_relaxed);
+                    publish_fast_table_locked();
                 }
             }
         }
@@ -2511,7 +2603,9 @@ private:
 
         auto restore_draining = [&]() noexcept {
             if (draining_incumbent) {
+                std::lock_guard<std::mutex> lock(mu_);
                 draining_incumbent->draining.store(false, std::memory_order_relaxed);
+                publish_fast_table_locked();
             }
         };
 
@@ -2546,6 +2640,8 @@ private:
             }
             if (slots_[0]) {
                 old_slot0 = std::move(slots_[0]);
+                old_slot0->active_in_session.store(false, std::memory_order_release);
+                publish_fast_table_locked();
             }
             my_rx_snapshot = rx_next_;
         }
@@ -2642,12 +2738,16 @@ private:
                 bound_stream->rel_epoch = active_rel_epoch_;
                 bound_stream->single_stream_lowat = (negotiated_count_ == 0);
                 std::shared_ptr<SlotStream> prev_slot = std::move(slots_[slot]);
+                if (prev_slot) {
+                    prev_slot->active_in_session.store(false, std::memory_order_release);
+                }
                 if (slot_had_bound_[slot]) {
                     slot_rebinds_.fetch_add(1, std::memory_order_relaxed);
                 }
                 slot_had_bound_[slot] = true;
                 slot_highest_gen_[slot] = gen;
                 slot_replace_requested_[slot] = false;
+                bound_stream->active_in_session.store(true, std::memory_order_release);
                 slots_[slot] = bound_stream;
                 if (old_slot0) {
                     rescue_or_drop_leftover_locked(old_slot0);
@@ -3001,6 +3101,10 @@ private:
     std::atomic<uint64_t> session_epoch_{0};
 
     LinkMetrics metrics_{};
+    mutable std::atomic_flag fast_table_latch_ = ATOMIC_FLAG_INIT;
+    std::shared_ptr<const FastSlotTable> fast_table_;
+    std::atomic<bool> fast_data_ready_{false};
+    std::atomic<uint16_t> fast_mtu_{kDefaultLinkMtu};
     std::atomic<uint64_t> tx_packets_{0};
     std::atomic<uint64_t> rx_packets_{0};
     std::atomic<uint64_t> tx_queue_drops_{0};
@@ -3012,7 +3116,8 @@ private:
     std::unique_ptr<ReliabilityReceiver> rel_receiver_;
 
     std::mutex cb_mu_;
-    PacketSinkFn packet_sink_;
+    std::atomic<uint64_t> packet_sink_gen_{0};
+    std::shared_ptr<const PacketSinkFn> packet_sink_ptr_;
     StateCallbackFn state_callback_;
     std::function<void()> bgp_event_callback_;
 

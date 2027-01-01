@@ -300,6 +300,14 @@ public:
                                    std::string& error,
                                    bool* record_consumed_out = nullptr);
 
+    /// Zero-copy receive returning a `std::span` into the session's decrypted frame
+    /// buffer, valid until the next `receive_record*` / `adopt` / destruction call.
+    bool receive_record_view(InboundStream& io,
+                             uint8_t& kind_out,
+                             std::span<const uint8_t>& body_out,
+                             size_t* wire_bytes_out,
+                             std::string& error);
+
     /// Receives and authenticates the next logical record (transparently unpacking
     /// multi-record batch frames and discarding inner/outer padding). Permanently
     /// latches `rx_failed_` on any authentication or framing failure.
@@ -311,6 +319,9 @@ public:
 
 private:
     bool fill_rx_bytes(InboundStream& io, size_t needed, std::string& error);
+    bool pop_next_plain_record(uint8_t& kind_out,
+                               std::span<const uint8_t>& body_out,
+                               std::string& error) noexcept;
     bool fail_rx_permanently(std::string& error, const char* reason) noexcept;
 
     CarrierDirectionState tx_;
@@ -327,11 +338,14 @@ private:
     std::vector<uint8_t> pending_tx_wire_;
     size_t pending_tx_offset_{0};
 
+    static constexpr size_t kRxStreamBufCapacity = 65536;
     std::vector<uint8_t> rx_stream_buf_;
     size_t rx_stream_head_{0};
+    size_t rx_stream_tail_{0};
     std::vector<uint8_t> rx_raw_scratch_;
     std::vector<uint8_t> rx_plain_scratch_;
-    std::deque<DecodedLogicalRecord> rx_unpacked_queue_;
+    size_t rx_plain_pos_{0};
+    size_t rx_plain_len_{0};
 };
 
 /// Executes Initiator `M1 -> M2` 1-RTT PFS handshake over `io`.

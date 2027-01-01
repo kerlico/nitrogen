@@ -1413,6 +1413,159 @@ void test_slot_queue_lifetime() {
     assert(slot.atomic_queued_bytes.load() == 0);
 }
 
+void test_low_entropy_simd_scalar_parity() {
+    std::array<uint8_t, 32> key{};
+    for (size_t i = 0; i < key.size(); ++i) key[i] = static_cast<uint8_t>(i * 7 + 3);
+    LowEntropyTable tbl(key);
+
+    constexpr size_t kGroups = 257;
+    std::vector<uint8_t> raw(kGroups * kLowEntropyRawGroupBytes);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFFu);
+    }
+
+    for (uint64_t seq = 0; seq < 32; ++seq) {
+        std::vector<uint8_t> wire_simd(kGroups * kLowEntropyWireGroupBytes);
+        std::vector<uint8_t> wire_scalar(kGroups * kLowEntropyWireGroupBytes);
+        tbl.encode_groups(seq, 0, raw.data(), kGroups, wire_simd.data());
+        tbl.encode_groups_scalar(seq, 0, raw.data(), kGroups, wire_scalar.data());
+        assert(wire_simd == wire_scalar);
+
+        std::vector<uint8_t> dec_simd(raw.size());
+        std::vector<uint8_t> dec_scalar(raw.size());
+        assert(tbl.decode_groups(seq, 0, wire_simd.data(), kGroups, dec_simd.data()));
+        assert(tbl.decode_groups_scalar(seq, 0, wire_simd.data(), kGroups, dec_scalar.data()));
+        assert(dec_simd == raw);
+        assert(dec_scalar == raw);
+
+        // Verify in-place decoding parity (`raw_out == wire_in`).
+        std::vector<uint8_t> inplace = wire_simd;
+        assert(tbl.decode_groups(seq, 0, inplace.data(), kGroups, inplace.data()));
+        assert(std::memcmp(inplace.data(), raw.data(), raw.size()) == 0);
+    }
+
+    // Verify invalid wire symbols are rejected by both SIMD and scalar decoders.
+    uint8_t bad_sym = 0;
+    for (int v = 0; v < 256; ++v) {
+        if ((tbl.dec_tagged[static_cast<size_t>(v)] & 0x80u) == 0) {
+            bad_sym = static_cast<uint8_t>(v);
+            break;
+        }
+    }
+    std::vector<uint8_t> one_wire(kLowEntropyWireGroupBytes);
+    tbl.encode_groups(0, 0, raw.data(), 1, one_wire.data());
+    const uint8_t raw_p = tbl.raw_pos_at(0, 0);
+    for (size_t lane = 0; lane < kLowEntropyWireGroupBytes; ++lane) {
+        if (lane == raw_p) continue;
+        std::vector<uint8_t> corrupted = one_wire;
+        corrupted[lane] = bad_sym;
+        uint8_t out_buf[kLowEntropyRawGroupBytes]{};
+        assert(!tbl.decode_groups(0, 0, corrupted.data(), 1, out_buf));
+        assert(!tbl.decode_groups_scalar(0, 0, corrupted.data(), 1, out_buf));
+    }
+}
+
+void test_single_flow_strict_ordering_under_burst() {
+    std::array<uint8_t, 32> psk_bytes{};
+    psk_bytes.fill(0x61);
+    TempSecretFile psk_file(encode_base64_32(psk_bytes) + "\n");
+    const std::string link_id = "61616161616161616161616161616161";
+    const uint16_t port = pick_free_tcp_port();
+
+    Stats stats_a;
+    Stats stats_b;
+    std::string err;
+
+    auto make_spec = [&](const std::string& name, LinkMode mode) {
+        LinkSpec s;
+        s.name = name;
+        s.protocol = "nitrogen";
+        s.mode = mode;
+        s.streams = 4;
+        s.streams_explicit = true;
+        s.mtu = 1360;
+        s.probe_interval_ms = 500;
+        s.probe_timeout_ms = 2000;
+        s.fast_failover_ms = 1000;
+        s.fast_failover_explicit = true;
+        s.settings = nlohmann::json{
+            {"linkId", link_id},
+            {"pskFile", psk_file.path},
+            {"lowEntropy", false},
+            {"paddingMax", 0},
+        };
+        if (mode == LinkMode::Listen) {
+            s.listen = "127.0.0.1";
+            s.port = port;
+        } else {
+            s.address = "127.0.0.1";
+            s.port = port;
+        }
+        return s;
+    };
+
+    auto listener = create_nitrogen_peer_link(make_spec("ord-srv", LinkMode::Listen), stats_a, err);
+    assert(listener && err.empty());
+    auto dialer = create_nitrogen_peer_link(make_spec("ord-cli", LinkMode::Dial), stats_b, err);
+    assert(dialer && err.empty());
+
+    std::mutex rx_mu;
+    std::vector<uint32_t> rx_seqs;
+    listener->set_packet_sink([&](std::span<const uint8_t> pkt) {
+        if (pkt.size() >= 44 && (pkt[0] >> 4) == 4) {
+            const uint32_t seq = (uint32_t(pkt[40]) << 24) | (uint32_t(pkt[41]) << 16) |
+                                 (uint32_t(pkt[42]) << 8) | uint32_t(pkt[43]);
+            std::lock_guard<std::mutex> lock(rx_mu);
+            rx_seqs.push_back(seq);
+        }
+    });
+
+    assert(wait_until([&] {
+        const auto m1 = dialer->metrics();
+        const auto m2 = listener->metrics();
+        return m1.state == LinkHealthState::Ready && m1.active_data_slots == 4 &&
+               m2.state == LinkHealthState::Ready && m2.active_data_slots == 4;
+    }, 3000));
+
+    // Blast 512 full-MTU packets (~696 KiB, >> old 64 KiB congestion threshold) on one
+    // TCP 5-tuple across a 4-slot link: every delivered packet must remain strictly in order.
+    constexpr uint32_t kTotalPkts = 512;
+    std::vector<uint8_t> pkt(1360, 0);
+    pkt[0] = 0x45;
+    pkt[2] = static_cast<uint8_t>(pkt.size() >> 8);
+    pkt[3] = static_cast<uint8_t>(pkt.size() & 0xFFu);
+    pkt[8] = 64;
+    pkt[9] = 6;  // TCP
+    pkt[12] = 10; pkt[13] = 200; pkt[14] = 1; pkt[15] = 1;
+    pkt[16] = 10; pkt[17] = 200; pkt[18] = 3; pkt[19] = 1;
+    pkt[20] = 0x30; pkt[21] = 0x39;  // sport 12345
+    pkt[22] = 0x01; pkt[23] = 0xBB;  // dport 443
+
+    for (uint32_t seq = 1; seq <= kTotalPkts; ++seq) {
+        pkt[40] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+        pkt[41] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+        pkt[42] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        pkt[43] = static_cast<uint8_t>(seq & 0xFFu);
+        assert(dialer->send_ip_packet(pkt, 0));
+    }
+
+    assert(wait_until([&] {
+        std::lock_guard<std::mutex> lock(rx_mu);
+        return rx_seqs.size() == kTotalPkts;
+    }, 3000));
+
+    {
+        std::lock_guard<std::mutex> lock(rx_mu);
+        assert(rx_seqs.size() == kTotalPkts);
+        for (uint32_t i = 0; i < kTotalPkts; ++i) {
+            assert(rx_seqs[i] == i + 1);
+        }
+    }
+
+    dialer->stop();
+    listener->stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1420,6 +1573,8 @@ int main() {
     test_listener_worker_recovery();
     test_candidate_lifetime();
     test_slot_queue_lifetime();
+    test_low_entropy_simd_scalar_parity();
+    test_single_flow_strict_ordering_under_burst();
     test_low_entropy_statistics_and_length_diversity();
     test_active_probe_silence_replay_and_short_writes();
     test_config_validation_and_secret_hygiene();

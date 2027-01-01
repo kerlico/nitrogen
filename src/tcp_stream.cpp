@@ -65,8 +65,6 @@ public:
         if (capacity == 0) return 0;
         for (;;) {
             if (aborted_.load(std::memory_order_acquire)) return 0;
-            const int wait_rc = abort_pipe_.wait_readable(fd_, -1);
-            if (wait_rc <= 0) return 0;
             int recv_flags = 0;
 #ifdef MSG_DONTWAIT
             recv_flags |= MSG_DONTWAIT;
@@ -74,7 +72,11 @@ public:
             ssize_t n = ::recv(fd_, buffer, capacity, recv_flags);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    const int wait_rc = abort_pipe_.wait_readable(fd_, -1);
+                    if (wait_rc <= 0) return 0;
+                    continue;
+                }
                 throw OpenError(OpenError::Kind::Transport);
             }
             return static_cast<size_t>(n);
