@@ -1662,6 +1662,156 @@ void test_flow_cache_balanced_and_slot_sfq() {
     }
     assert(seen_bully > 0 && seen_gentle > 0);
     assert(seen_bully == seen_gentle || seen_bully == seen_gentle + 1);
+
+    // 3. Congestion-first slot admission + 250 ms flowlet switching:
+    //    Uncongested slots (< 512 KiB) outrank congested 0-flow slots on new admission,
+    //    and an active flow on a congested slot switches only after a >= 250 ms idle gap.
+    {
+        BoundedFlowCache fc;
+        std::array<size_t, 17> qbytes{};
+        const auto read_q = [](const void* ctx, uint8_t s) noexcept -> size_t {
+            return (*static_cast<const std::array<size_t, 17>*>(ctx))[s];
+        };
+        const int64_t base_t = 5'000'000'000LL;
+        // Pre-populate slot 4 with two flows while slots 1..3 are congested (>= 512 KiB).
+        qbytes[1] = 700 * 1024;
+        qbytes[2] = 700 * 1024;
+        qbytes[3] = 700 * 1024;
+        qbytes[4] = 0;
+        assert(fc.pick_slot_balanced(0xAA01u, mask4, read_q, &qbytes, base_t) == 4);
+        assert(fc.pick_slot_balanced(0xAA02u, mask4, read_q, &qbytes, base_t + 1) == 4);
+        assert(fc.pick_slot_balanced(0xAA03u, mask4, read_q, &qbytes, base_t + 2) == 4);
+
+        // Now slot 4 becomes congested (800 KiB) while slot 2 drains to 0 KiB.
+        qbytes[4] = 800 * 1024;
+        qbytes[2] = 0;
+        // Mid-burst packets (< 250 ms idle gap) stay pinned to slot 4 to prevent TCP reordering.
+        assert(fc.pick_slot_balanced(0xAA01u, mask4, read_q, &qbytes,
+                                     base_t + 100'000'000LL) == 4);
+        assert(fc.pick_slot_balanced(0xAA01u, mask4, read_q, &qbytes,
+                                     base_t + 250'000'000LL) == 4);
+        // After a 260 ms idle gap since the previous packet, flowlet switching moves to slot 2.
+        assert(fc.pick_slot_balanced(0xAA01u, mask4, read_q, &qbytes,
+                                     base_t + 510'000'000LL) == 2);
+        assert(fc.pick_slot_balanced(0xAA01u, mask4, read_q, &qbytes,
+                                     base_t + 520'000'000LL) == 2);
+    }
+}
+
+void test_wave_batching_and_superwrite_e2e() {
+    std::array<uint8_t, 32> psk_bytes{};
+    psk_bytes.fill(0x73);
+    TempSecretFile psk_file(encode_base64_32(psk_bytes) + "\n");
+    const std::string link_id = "73737373737373737373737373737373";
+    const uint16_t port = pick_free_tcp_port();
+
+    Stats stats_a;
+    Stats stats_b;
+    std::string err;
+
+    auto make_spec = [&](const std::string& name, LinkMode mode) {
+        LinkSpec s;
+        s.name = name;
+        s.protocol = "nitrogen";
+        s.mode = mode;
+        s.streams = 4;
+        s.streams_explicit = true;
+        s.mtu = 1360;
+        s.probe_interval_ms = 500;
+        s.probe_timeout_ms = 2000;
+        s.fast_failover_ms = 1000;
+        s.fast_failover_explicit = true;
+        s.settings = nlohmann::json{
+            {"linkId", link_id},
+            {"pskFile", psk_file.path},
+            {"lowEntropy", true},
+            {"paddingMax", 32},
+        };
+        if (mode == LinkMode::Listen) {
+            s.listen = "127.0.0.1";
+            s.port = port;
+        } else {
+            s.address = "127.0.0.1";
+            s.port = port;
+        }
+        return s;
+    };
+
+    auto listener = create_nitrogen_peer_link(make_spec("wv-srv", LinkMode::Listen), stats_a, err);
+    assert(listener && err.empty());
+    auto dialer = create_nitrogen_peer_link(make_spec("wv-cli", LinkMode::Dial), stats_b, err);
+    assert(dialer && err.empty());
+
+    std::mutex rx_mu;
+    std::array<std::vector<uint32_t>, 4> per_flow_seqs;
+    size_t total_rx = 0;
+    listener->set_packet_sink([&](std::span<const uint8_t> pkt) {
+        if (pkt.size() >= 45 && (pkt[0] >> 4) == 4) {
+            const uint8_t flow_idx = pkt[44] & 3u;
+            const uint32_t seq = (uint32_t(pkt[40]) << 24) | (uint32_t(pkt[41]) << 16) |
+                                 (uint32_t(pkt[42]) << 8) | uint32_t(pkt[43]);
+            std::lock_guard<std::mutex> lock(rx_mu);
+            per_flow_seqs[flow_idx].push_back(seq);
+            ++total_rx;
+        }
+    });
+
+    assert(wait_until([&] {
+        const auto m1 = dialer->metrics();
+        const auto m2 = listener->metrics();
+        return m1.state == LinkHealthState::Ready && m1.active_data_slots == 4 &&
+               m2.state == LinkHealthState::Ready && m2.active_data_slots == 4;
+    }, 3000));
+
+    // Send 8 PeerLinkTxWave bursts of 32 packets across 4 concurrent TCP flows (256 packets total).
+    constexpr uint32_t kWaves = 8;
+    constexpr uint32_t kWaveSize = 32;
+    std::array<uint32_t, 4> next_seq{1, 1, 1, 1};
+    std::vector<uint8_t> pkt(1360, 0x5A);
+    pkt[0] = 0x45;
+    pkt[2] = static_cast<uint8_t>(pkt.size() >> 8);
+    pkt[3] = static_cast<uint8_t>(pkt.size() & 0xFFu);
+    pkt[8] = 64;
+    pkt[9] = 6;  // TCP
+    pkt[12] = 10; pkt[13] = 200; pkt[14] = 2; pkt[15] = 1;
+    pkt[16] = 10; pkt[17] = 200; pkt[18] = 3; pkt[19] = 1;
+    pkt[22] = 0x14; pkt[23] = 0x51;  // dport 5201
+
+    for (uint32_t w = 0; w < kWaves; ++w) {
+        PeerLinkTxWave wave;
+        for (uint32_t i = 0; i < kWaveSize; ++i) {
+            const uint8_t f = static_cast<uint8_t>(i & 3u);
+            const uint16_t sport = static_cast<uint16_t>(20000 + f);
+            const uint32_t seq = next_seq[f]++;
+            pkt[20] = static_cast<uint8_t>(sport >> 8);
+            pkt[21] = static_cast<uint8_t>(sport & 0xFFu);
+            pkt[40] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+            pkt[41] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+            pkt[42] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+            pkt[43] = static_cast<uint8_t>(seq & 0xFFu);
+            pkt[44] = f;
+            assert(dialer->send_ip_packet(pkt, 0));
+        }
+    }
+
+    assert(wait_until([&] {
+        std::lock_guard<std::mutex> lock(rx_mu);
+        return total_rx == kWaves * kWaveSize;
+    }, 3000));
+
+    {
+        std::lock_guard<std::mutex> lock(rx_mu);
+        for (size_t f = 0; f < 4; ++f) {
+            assert(per_flow_seqs[f].size() == (kWaves * kWaveSize) / 4);
+            for (size_t i = 0; i < per_flow_seqs[f].size(); ++i) {
+                assert(per_flow_seqs[f][i] == i + 1);
+            }
+        }
+    }
+    assert(dialer->metrics().tx_queue_drops == 0);
+
+    dialer->stop();
+    listener->stop();
 }
 
 }  // namespace
@@ -1674,6 +1824,7 @@ int main() {
     test_low_entropy_simd_scalar_parity();
     test_single_flow_strict_ordering_under_burst();
     test_flow_cache_balanced_and_slot_sfq();
+    test_wave_batching_and_superwrite_e2e();
     test_low_entropy_statistics_and_length_diversity();
     test_active_probe_silence_replay_and_short_writes();
     test_config_validation_and_secret_hygiene();

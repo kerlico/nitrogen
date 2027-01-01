@@ -34,9 +34,12 @@ public:
     static constexpr size_t kWays = 4;
     static constexpr size_t kRecentRingSize = 64;
     static constexpr int64_t kRecentActiveWindowNs = 10'000'000'000LL;  // 10 s
+    static constexpr int64_t kFlowletIdleRebalanceNs = 250'000'000LL;   // 250 ms
+    static constexpr size_t kCongestedQueueBytes = 512 * 1024;
 
     struct Entry {
         uint64_t sig{0};
+        int64_t last_ns{0};
         uint32_t tick{0};
         uint8_t slot{0};
     };

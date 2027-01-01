@@ -28,7 +28,7 @@ flowchart TB
     SESS["src/session.cpp<br/>NitrogenPeerLink + BgpByteChannel"]
     REL["src/reliability.cpp<br/>GF(2^8) Cauchy FEC + 1+1 PRP +<br/>5 ms 重排窗口"]
     CAR["src/carrier.cpp<br/>1-RTT PFS 握手<br/>16 KiB 批量 AEAD 与防重放缓存"]
-    LE["src/low_entropy.cpp<br/>基于链路密钥的 15-to-17<br/>SWAR + NEON 编解码"]
+    LE["src/low_entropy.cpp<br/>基于链路密钥的 15-to-17<br/>SWAR + AVX2 / NEON 编解码"]
     BSSL["kerlico-crypto (SDK BoringSSL)"]
     OUT["kerlico-outbound (SDK)<br/>直连 TCP、P2P 或落地流"]
 
@@ -69,10 +69,10 @@ flowchart TB
 | `src/tcp_stream.cpp/.hpp` | 直连 TCP 套接字、监听设置、连接取消、映射型 IPv4 地址规范化和 `allowFrom` 检查 |
 | `src/packet.hpp` | 会话记录和恢复记录共用的大端序字段读写、IP 报文长度精确检查 |
 | `src/flow.cpp/.hpp` | 识别分片的流签名和用于数据槽位选择的定长 `BoundedFlowCache` |
-| `src/low_entropy.hpp/.cpp` | `LowEntropyTable::from_psk` 使用确定性的 `HKDF-SHA256` 和无偏 ChaCha20 抽样，为每条链路从 `190` 个候选字节中选取 `94` 个可打印或空白 ASCII 字节及 `34` 个低汉明重量的二进制成帧字节，构成 128 符号字母表（`mean popcount ~ 3.29`，`73.44%` 可打印或空白）。每个会话使用 ChaCha20 Fisher-Yates 置换和 512 项原始字节位置表。64 位 SWAR 和 ARM64 NEON 的 `vqtbl4q_u8` / `vbslq_u8` 路径提供逐位一致的 `15-to-17` 编解码 |
+| `src/low_entropy.hpp/.cpp` | `LowEntropyTable::from_psk` 使用确定性的 `HKDF-SHA256` 和无偏 ChaCha20 抽样，为每条链路从 `190` 个候选字节中选取 `94` 个可打印或空白 ASCII 字节及 `34` 个低汉明重量的二进制成帧字节，构成 128 符号字母表（`mean popcount ~ 3.29`，`73.44%` 可打印或空白）。每个会话使用 ChaCha20 Fisher-Yates 置换和 512 项原始字节位置表。64 位 SWAR、x86_64 AVX2 和 ARM64 NEON 的 `vqtbl4q_u8` / `vbslq_u8` 路径提供逐位一致的 `15-to-17` 编解码 |
 | `src/carrier.hpp/.cpp` | 处理过滤过的 12 字节可打印 ASCII 前导和每条连接独立的握手编解码。1-RTT 临时 X25519 前向保密握手（`M1 -> M2`）带 `36..99` B 已认证的可打印 ASCII 后缀（可选 `\r\n` 结尾）和初始 TCP 分段写入。还负责三期各 `4,096` 项的单调时钟 `nonce_i` 防重放缓存、随机时限内静默读取探测、ChaCha20 的 24 位报头掩码流、`16,436` B 多记录批量 AEAD（`AES-256-GCM` / `ChaCha20-Poly1305`），并在接收失败后持续拒收 |
 | `src/session.hpp/.cpp` | `NitrogenPeerLink` 和 `BgpByteChannel` 执行 TCP 与 P2P 的 `allowFrom` 访问控制（支持双栈 `::ffff:a.b.c.d` 匹配），限制每个 IP 的待处理握手数，管理槽位接入与切换、按额度控制的 `64 KiB` / `256 KiB` BGP 环、最多 `32` 条记录的合并发送、按拥塞程度和承载路径调度、队列迁移、缓冲积压时的存活检测及密钥使用上限 |
-| `src/reliability.hpp/.cpp` | 按高低半字节拆分的 SIMD `GF(2^8)` Cauchy Reed-Solomon 编解码、立即发送系统码原始分片的 `ReliabilitySender`（`adaptive` / `fec` / `duplicate`）、逐位滑动的 `65,536` 位去重位图与 `2^62` / `+65,536` 序号限制，以及按 `windowMs`（默认 `5 ms`）限制等待时间的 `ReliabilityReceiver` |
+| `src/reliability.hpp/.cpp` | 按高低半字节拆分的 SIMD（x86_64 AVX2/SSSE3 与 ARM64 NEON）`GF(2^8)` Cauchy Reed-Solomon 编解码、立即发送系统码原始分片的 `ReliabilitySender`（`adaptive` / `fec` / `duplicate`）、逐位滑动的 `65,536` 位去重位图与 `2^62` / `+65,536` 序号限制，以及按 `windowMs`（默认 `5 ms`）限制等待时间的 `ReliabilityReceiver` |
 
 监听器先分配工作线程的链表节点，再创建线程。分配或启动失败时，监听器归还名额并关闭候选流。若槽位已经发布，启动失败会按 I/O 失败流程回收该槽位。等待工作线程退出时不持有 `workers_mu_`。
 
@@ -164,7 +164,7 @@ stateDiagram-v2
 
 ## 6. 数据面
 
-每个已绑定的 `SlotStream` 有一个接收线程和一个归其所有的发送线程，两者均使用 `1 MiB` 栈的 `CompactThread`，各自独占密码状态。直连 TCP 套接字采用 `tune_tcp_socket`（`TCP_NODELAY`、`SO_NOSIGPIPE` 和可用时的内核 BBR）。`streams == 0` 时，`TCP_NOTSENT_LOWAT` 上限为 `64 KiB`。必要时，直连流 I/O 通过 `poll` 等待。
+每个已绑定的 `SlotStream` 有一个接收线程和一个归其所有的发送线程，两者均使用 `1 MiB` 栈的 `CompactThread`，各自独占密码状态。直连 TCP 套接字采用 `tune_tcp_socket`（`TCP_NODELAY`、`SO_NOSIGPIPE` 和可用时的内核 BBR）。`streams == 0` 时，`TCP_NOTSENT_LOWAT` 上限为 `64 KiB`。直连流读取使用配置了 `SO_RCVTIMEO`（`100 ms`）和 `SO_SNDTIMEO`（`250 ms`）的 `::recv()`，关闭时由 `::shutdown(SHUT_RDWR)` 唤醒。
 
 ```mermaid
 flowchart TB
@@ -177,10 +177,10 @@ flowchart TB
     DTX --> SEAL
 ```
 
-图中为默认编码路径。队列里只有一个报文时，合批等待时间为 `0 us`。小于 `512 B` 的帧可以添加随机内部填充。若已有多条记录排队，发送线程每次 AEAD 加密和 `15-to-17` SIMD 编码最多合并 `32` 条记录（`16,436 B`）。直连路径的默认后缀范围为 `0..33 B`，共 `34 = 2 * 17` 种选择，可覆盖全部 `17` 个余数。
+图中为默认编码路径。队列里只有一个报文时，合批等待时间为 `0 us`。小于 `512 B` 的帧可以添加随机内部填充。若已有多条记录排队，发送线程每次取锁最多弹出 `4` 个帧（总计 `<= 64 KiB`，单帧最多 `32` 条记录或 `16,436 B`），原位完成 AEAD 封装与编码后合并为一次流写入。直连路径的默认后缀范围为 `0..33 B`，共 `34 = 2 * 17` 种选择，可覆盖全部 `17` 个余数。
 
 - `BgpByteChannel` 将重传恢复偏移量（`rx_next_`）和窗口额度（`tx_acked_`，上限为 `rx_read_offset_ + 192 KiB`）分开管理，并在控制队列中为合并的 `BGP_ACK` 预留空间，避免 `slot = 0` 无中断重连时溢出 `256 KiB` 接收环。槽位发送线程实际向套接字写入 `PING` 时才开始计算探测时限。如果上传缓冲区积压，已认证报文的接收时间戳持续前移就能延长存活时限。
-- `streams: 1..16` 时，未分片的 TCP/UDP/SCTP 报文按 `(src, dst, proto, sport, dport)` 散列，分片的 IPv4/IPv6 报文按 `(src, dst, proto, frag_id)` 散列。写入持续 `>= 2 ms` 或队列达到 `>= 64 KiB` 的槽位立即降级。槽位关闭后，尚未发出的记录转移到可用的承载连接。`stripeLandings` 将槽位分散到不同的 `via` 落地端点。
+- `streams: 1..16` 时，未分片的 TCP/UDP/SCTP 报文按 `(src, dst, proto, sport, dport)` 散列，分片的 IPv4/IPv6 报文按 `(src, dst, proto, frag_id)` 散列。处于写背压（单次写入持续 `>= 25 ms` 或排队字节达到 `>= 512 KiB`，单槽位 SFQ 预算上限 `3,072` 包 / `4 MiB`）的槽位排序在未拥塞槽位之后，缓存的流在空闲间隔达到 `250 ms`（Flowlet 边界）时重新平衡到未拥塞槽位，`PeerLinkTxWave` 在 `tx_mu` 锁外准备报文拷贝并按波次一次性入队唤醒。槽位关闭后，尚未发出的记录转移到可用的承载连接。`stripeLandings` 将槽位分散到不同的 `via` 落地端点。
 - 在自适应模式下启用 `reliability` 后，系统码原始帧 `REL_DATA` 立即发送，同时计算 `1..4` 个 `GF(2^8)` Cauchy Reed-Solomon 校验分片（`REL_PARITY`）。长度 `<= smallPacketBytes` 的报文采用 `1+1` 复制。接收端使用覆盖 `65,536` 个报文的逐位滑动去重位图和默认窗口为 `5 ms` 的按序交付环形缓冲区。
 
 ## 7. 配置
@@ -247,7 +247,7 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 | `nitrogen_carrier_and_session` | 队列所有权与优先级、BGP 环形缓冲区回绕、槽位退出与队列迁移 |
 | `nitrogen_carrier_and_session` | 统计 `1.1 MiB` 的传输样本。每字节平均置位数在 `[3.15, 3.38)` 内，可打印 ASCII 占比超过 `70%`，香农熵不高于 `7.30`，所有字节值 `0x00` 至 `0xFF` 均出现。 |
 | `nitrogen_carrier_and_session` | 握手、小 ACK 和 `16 KiB` 大批次的长度对 `17` 和 `8` 取模后分布均匀。连续可打印字符至少达到 `36 B`。另检查握手分两段或三段写入的分布。 |
-| `nitrogen_carrier_and_session` | `LowEntropyTable::from_psk` 按 PSK 区分字母表，NEON 与标量实现逐位一致 |
+| `nitrogen_carrier_and_session` | `LowEntropyTable::from_psk` 按 PSK 区分字母表，AVX2、NEON 与标量编解码逐位一致，拥塞优先槽位选择与 `250 ms` Flowlet 切换 |
 | `nitrogen_carrier_and_session` | `CarrierReplayCache` 处理时钟回退、`UINT64_MAX` 和三桶保留 `600 s`。小于 `160 B` 与不小于 `160 B` 的输入使用相同的静默读取时限。 |
 | `nitrogen_carrier_and_session` | 部分写入返回 `Again` 后不重复发送、`rx_failed_` 持续生效、双栈 `allowFrom` 对 `::ffff:` 和 `::/0` 的匹配，以及建连期间或刚建连时立即拒绝连接 |
 | `nitrogen_carrier_and_session` | `slot = 0` 无中断重连时 `256 KiB` BGP 接收环饱和、`0600` 文件权限、密钥脱敏和文件描述符数量守恒 |
@@ -256,6 +256,6 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 
 ## 10. 性能
 
-`LowEntropyTable::encode_groups` 用 3 组 64 位 SWAR 掩码和移位将两个 `56` 位半块拆为十六个 `7` 位通道，在 ARM64 NEON 上用一次 `vqtbl4q_u8` 双表查找映射全部 16 个由链路密钥确定的低熵符号。再用无分支的 `vextq_u8` 和 `vbslq_u8` 将第 15 个原始密文字节插入 `raw_pos_at(frame_seq, g)`（帧体增加 `13.33%`，`lowEntropy: false` 时为 `0%`）。`decode_groups` 用一次 `vbslq_u8` 混合提取全部 16 个低熵通道，再用四组分区 `vqtbl4q_u8` 寄存器查表和 `vminvq_u8` 验证、转换全部 256 个字节值。
+`LowEntropyTable::encode_groups` 用 3 组 64 位 SWAR 掩码和移位将两个 `56` 位半块拆为十六个 `7` 位通道，在 x86_64 AVX2（每轮并发处理 `2` 组 `30 -> 34 B`）或 ARM64 NEON `vqtbl4q_u8` 双表查找上映射全部 16 个由链路密钥确定的低熵符号，再将第 15 个原始密文字节插入 `raw_pos_at(frame_seq, g)`（帧体增加 `13.33%`，`lowEntropy: false` 时为 `0%`）。`decode_groups` 提取全部 16 个低熵通道，并通过 256 位 AVX2 或四组分区 NEON `vqtbl4q_u8` 寄存器查表验证、转换全部 256 个字节值。高吞吐传输时，`PeerLinkTxWave` 在 `tx_mu` 锁外准备报文拷贝并按波次一次性唤醒数据槽位，`run_slot_tx` 每次取锁最多弹出 `4` 个帧（`<= 64 KiB`，单帧最多 `32` 包或 `16,436` B）原位封装并通过单次 `write()` 合并写出，稀疏单包则保持 `0 us` 等待；流选择采用零堆分配的 `4,096` 项 4 路组相联 SipHash-2-4 缓存与 `250 ms` Flowlet 均衡。测量方法、套接字参数与链路集成模型见 [docs/zh/optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/zh/optimization.md) 和 [docs/zh/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/zh/architecture.md)。
 
 批量传输时，`run_slot_tx` 每次 AEAD 加密和 `write()` 系统调用最多合并 `32` 个排队报文（`<= 16,436` B），稀疏单包的合批等待时间为 `0 us`。流选择使用固定的 `4,096` 项四路组相联 SipHash-2-4 缓存，稳定运行时不分配堆内存。共享测量方法、套接字调优参数和链路集成模型见[优化指南](https://github.com/kerlico/kerlico/blob/main/docs/zh/optimization.md)和[系统架构](https://github.com/kerlico/kerlico/blob/main/docs/zh/architecture.md)。
