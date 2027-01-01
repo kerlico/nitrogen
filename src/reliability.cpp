@@ -3,7 +3,10 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__SSSE3__)
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define KERLICO_NITROGEN_REL_X86 1
+#include <cpuid.h>
+#include <immintrin.h>
 #include <tmmintrin.h>
 #endif
 
@@ -125,6 +128,101 @@ bool invert_small_gf256_matrix(const uint8_t mat[kMaxFecParityShards][kMaxFecPar
     return true;
 }
 
+#if defined(KERLICO_NITROGEN_REL_X86)
+bool rel_cpu_has_ssse3() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0) return false;
+        return (ecx & bit_SSSE3) != 0;
+    }();
+    return supported;
+}
+
+bool rel_cpu_has_avx2() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0) return false;
+        if ((ecx & bit_OSXSAVE) == 0 || (ecx & bit_AVX) == 0) return false;
+        uint32_t xcr0_lo = 0;
+        uint32_t xcr0_hi = 0;
+        asm volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        if ((xcr0_lo & 0x6u) != 0x6u) return false;
+        unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+        if (__get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7) == 0) return false;
+        return (ebx7 & bit_AVX2) != 0;
+    }();
+    return supported;
+}
+
+__attribute__((target("avx2")))
+size_t gf256_xor_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src, size_t len) noexcept {
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(d, s));
+    }
+    return i;
+}
+
+__attribute__((target("ssse3")))
+size_t gf256_xor_ssse3(uint8_t* __restrict dst, const uint8_t* __restrict src, size_t len) noexcept {
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(d, s));
+    }
+    return i;
+}
+
+__attribute__((target("avx2")))
+size_t gf256_mul_acc_avx2(uint8_t* __restrict dst,
+                          const uint8_t* __restrict src,
+                          const uint8_t* __restrict t_lo,
+                          const uint8_t* __restrict t_hi,
+                          size_t len) noexcept {
+    const __m256i vlo = _mm256_broadcastsi128_si256(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(t_lo)));
+    const __m256i vhi = _mm256_broadcastsi128_si256(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(t_hi)));
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        const __m256i s0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i lo_idx = _mm256_and_si256(s0, mask0f);
+        const __m256i hi_idx = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask0f);
+        const __m256i p0 =
+            _mm256_xor_si256(_mm256_shuffle_epi8(vlo, lo_idx), _mm256_shuffle_epi8(vhi, hi_idx));
+        const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(d0, p0));
+    }
+    return i;
+}
+
+__attribute__((target("ssse3")))
+size_t gf256_mul_acc_ssse3(uint8_t* __restrict dst,
+                           const uint8_t* __restrict src,
+                           const uint8_t* __restrict t_lo,
+                           const uint8_t* __restrict t_hi,
+                           size_t len) noexcept {
+    const __m128i vlo = _mm_load_si128(reinterpret_cast<const __m128i*>(t_lo));
+    const __m128i vhi = _mm_load_si128(reinterpret_cast<const __m128i*>(t_hi));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i lo_idx = _mm_and_si128(s0, mask0f);
+        const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(s0, 4), mask0f);
+        const __m128i p0 =
+            _mm_xor_si128(_mm_shuffle_epi8(vlo, lo_idx), _mm_shuffle_epi8(vhi, hi_idx));
+        const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(d0, p0));
+    }
+    return i;
+}
+#endif
+
 }  // namespace
 
 // GF(2^8) Cauchy Primitives
@@ -164,11 +262,11 @@ void gf256_mul_acc(uint8_t* __restrict dst,
         for (; i + 16 <= len; i += 16) {
             vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)));
         }
-#elif defined(__SSSE3__)
-        for (; i + 16 <= len; i += 16) {
-            __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
-            __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(d, s));
+#elif defined(KERLICO_NITROGEN_REL_X86)
+        if (len >= 32 && rel_cpu_has_avx2()) {
+            i = gf256_xor_avx2(dst, src, len);
+        } else if (len >= 16 && rel_cpu_has_ssse3()) {
+            i = gf256_xor_ssse3(dst, src, len);
         }
 #endif
         for (; i < len; ++i) {
@@ -202,18 +300,11 @@ void gf256_mul_acc(uint8_t* __restrict dst,
             veorq_u8(vqtbl1q_u8(vlo, vandq_u8(s0, mask0f)), vqtbl1q_u8(vhi, vshrq_n_u8(s0, 4)));
         vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), p0));
     }
-#elif defined(__SSSE3__)
-    const __m128i vlo = _mm_load_si128(reinterpret_cast<const __m128i*>(t_lo));
-    const __m128i vhi = _mm_load_si128(reinterpret_cast<const __m128i*>(t_hi));
-    const __m128i mask0f = _mm_set1_epi8(0x0F);
-    for (; i + 16 <= len; i += 16) {
-        const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        const __m128i lo_idx = _mm_and_si128(s0, mask0f);
-        const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(s0, 4), mask0f);
-        const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(vlo, lo_idx),
-                                         _mm_shuffle_epi8(vhi, hi_idx));
-        const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(d0, p0));
+#elif defined(KERLICO_NITROGEN_REL_X86)
+    if (len >= 32 && rel_cpu_has_avx2()) {
+        i = gf256_mul_acc_avx2(dst, src, t_lo, t_hi, len);
+    } else if (len >= 16 && rel_cpu_has_ssse3()) {
+        i = gf256_mul_acc_ssse3(dst, src, t_lo, t_hi, len);
     }
 #endif
 
@@ -719,7 +810,11 @@ ReliabilityReceiver::~ReliabilityReceiver() {
 }
 
 void ReliabilityReceiver::start() {
-    if (started_.exchange(true, std::memory_order_acq_rel)) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (stopped_.load(std::memory_order_acquire) ||
+        started_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     timer_thread_ = CompactThread([this]() { timer_loop(); });
 }
 

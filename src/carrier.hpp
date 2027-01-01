@@ -4,6 +4,7 @@
 // Link configuration and the replay cache are shared across streams. See
 // docs/design.md for the 1-RTT handshake and authenticated batch layout.
 
+#include "kerlico/core/fast_containers.hpp"
 #include "kerlico/outbound/outbound.hpp"
 #include "low_entropy.hpp"
 
@@ -275,8 +276,20 @@ public:
                     std::vector<uint8_t>& wire_out,
                     std::string& error);
 
+    /// Appends one sealed wire frame for `records` onto `pending_tx_wire_` so
+    /// callers with multiple queued batches can coalesce frames into one write.
+    bool append_batch_for_tx(std::span<const LogicalRecordView> records,
+                             std::string& error);
+
     bool has_pending_tx() const noexcept {
-        return pending_tx_offset_ < pending_tx_wire_.size();
+        return pending_tx_offset_ < pending_tx_size_;
+    }
+
+    /// True while additional unpacked sub-records remain in the current decrypted RX frame.
+    bool has_buffered_plain_records() const noexcept {
+        return !rx_failed_ && rx_plain_pos_ < rx_plain_len_ &&
+               rx_plain_scratch_.data() != nullptr &&
+               rx_plain_scratch_[rx_plain_pos_] != kRecordPadEnd;
     }
 
     CarrierWriteStatus flush_pending_tx(InboundStream& io,
@@ -318,6 +331,10 @@ public:
                         std::string& error);
 
 private:
+    bool seal_batch_append(std::span<const LogicalRecordView> records,
+                           AlignedRawBuf& dst,
+                           size_t& dst_len,
+                           std::string& error);
     bool fill_rx_bytes(InboundStream& io, size_t needed, std::string& error);
     bool pop_next_plain_record(uint8_t& kind_out,
                                std::span<const uint8_t>& body_out,
@@ -333,17 +350,17 @@ private:
     bool rx_failed_{false};
     bool pending_unacked_retry_{false};
 
-    std::vector<uint8_t> tx_plain_scratch_;
-    std::vector<uint8_t> tx_raw_scratch_;
-    std::vector<uint8_t> pending_tx_wire_;
+    AlignedRawBuf tx_raw_scratch_;
+    AlignedRawBuf pending_tx_wire_;
+    size_t pending_tx_size_{0};
     size_t pending_tx_offset_{0};
 
-    static constexpr size_t kRxStreamBufCapacity = 65536;
-    std::vector<uint8_t> rx_stream_buf_;
+    static constexpr size_t kRxStreamBufCapacity = 262144;
+    AlignedRawBuf rx_stream_buf_;
     size_t rx_stream_head_{0};
     size_t rx_stream_tail_{0};
-    std::vector<uint8_t> rx_raw_scratch_;
-    std::vector<uint8_t> rx_plain_scratch_;
+    AlignedRawBuf rx_raw_scratch_;
+    AlignedRawBuf rx_plain_scratch_;
     size_t rx_plain_pos_{0};
     size_t rx_plain_len_{0};
 };

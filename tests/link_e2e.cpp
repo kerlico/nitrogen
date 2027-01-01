@@ -943,7 +943,7 @@ void test_both_mode_static_key_collision_resolution() {
                     release_dials.store(true, std::memory_order_release);
                 } else {
                     const auto until =
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
                     while (!release_dials.load(std::memory_order_acquire) &&
                            std::chrono::steady_clock::now() < until) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));

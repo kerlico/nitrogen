@@ -13,6 +13,7 @@
 #elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define KERLICO_NITROGEN_X86_SSSE3 1
 #include <cpuid.h>
+#include <immintrin.h>
 #include <tmmintrin.h>
 #endif
 
@@ -251,6 +252,22 @@ bool cpu_has_ssse3() noexcept {
     return supported;
 }
 
+bool cpu_has_avx2() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0) return false;
+        if ((ecx & bit_OSXSAVE) == 0 || (ecx & bit_AVX) == 0) return false;
+        uint32_t xcr0_lo = 0;
+        uint32_t xcr0_hi = 0;
+        asm volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        if ((xcr0_lo & 0x6u) != 0x6u) return false;
+        unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+        if (__get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7) == 0) return false;
+        return (ebx7 & bit_AVX2) != 0;
+    }();
+    return supported;
+}
+
 __attribute__((target("ssse3")))
 void encode_groups_ssse3(const LowEntropyTable& tbl,
                          uint64_t frame_seq,
@@ -367,6 +384,241 @@ bool decode_groups_ssse3(const LowEntropyTable& tbl,
         pack_8x7_to_56(w0, d);
         pack_8x7_to_56(w1, d + 7);
         d[14] = raw14;
+    }
+    return true;
+}
+
+__attribute__((target("avx2")))
+void encode_groups_avx2(const LowEntropyTable& tbl,
+                        uint64_t frame_seq,
+                        size_t start_group,
+                        const uint8_t* __restrict raw_in,
+                        size_t groups,
+                        uint8_t* __restrict wire_out) noexcept {
+    const __m256i t0 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 0)));
+    const __m256i t1 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 16)));
+    const __m256i t2 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 32)));
+    const __m256i t3 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 48)));
+    const __m256i t4 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 64)));
+    const __m256i t5 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 80)));
+    const __m256i t6 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 96)));
+    const __m256i t7 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl.enc.data() + 112)));
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+
+    size_t g = 0;
+    for (; g + 2 <= groups; g += 2) {
+        const uint8_t* s0 = raw_in + g * kLowEntropyRawGroupBytes;
+        const uint8_t* s1 = s0 + kLowEntropyRawGroupBytes;
+        uint8_t* d0 = wire_out + g * kLowEntropyWireGroupBytes;
+        uint8_t* d1 = d0 + kLowEntropyWireGroupBytes;
+        const uint8_t p0 = tbl.raw_pos_at(frame_seq, start_group + g);
+        const uint8_t p1 = tbl.raw_pos_at(frame_seq, start_group + g + 1);
+
+        const uint64_t u0_0 = unpack_56_to_8x7(s0);
+        const uint64_t u0_1 = unpack_56_to_8x7(s0 + 7);
+        const uint64_t u1_0 = unpack_56_to_8x7(s1);
+        const uint64_t u1_1 = unpack_56_to_8x7(s1 + 7);
+
+        const __m256i idx = _mm256_set_epi64x(static_cast<long long>(u1_1),
+                                              static_cast<long long>(u1_0),
+                                              static_cast<long long>(u0_1),
+                                              static_cast<long long>(u0_0));
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(idx, 4), mask0f);
+
+        __m256i enc32 = _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_setzero_si256()),
+                                         _mm256_shuffle_epi8(t0, idx));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(1)),
+                                    _mm256_shuffle_epi8(t1, idx)));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(2)),
+                                    _mm256_shuffle_epi8(t2, idx)));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(3)),
+                                    _mm256_shuffle_epi8(t3, idx)));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(4)),
+                                    _mm256_shuffle_epi8(t4, idx)));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(5)),
+                                    _mm256_shuffle_epi8(t5, idx)));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(6)),
+                                    _mm256_shuffle_epi8(t6, idx)));
+        enc32 = _mm256_or_si256(
+            enc32, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(7)),
+                                    _mm256_shuffle_epi8(t7, idx)));
+
+        const __m256i shifted = _mm256_slli_si256(enc32, 1);
+        const __m256i keep_lo = _mm256_set_m128i(
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.keep_lo[p1])),
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.keep_lo[p0])));
+        const __m256i eq_pos = _mm256_set_m128i(
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.eq_pos[p1])),
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.eq_pos[p0])));
+        const __m256i v_raw = _mm256_set_m128i(_mm_set1_epi8(static_cast<char>(s1[14])),
+                                               _mm_set1_epi8(static_cast<char>(s0[14])));
+
+        __m256i out32 = _mm256_blendv_epi8(shifted, enc32, keep_lo);
+        out32 = _mm256_blendv_epi8(out32, v_raw, eq_pos);
+
+        const __m128i enc0 = _mm256_castsi256_si128(enc32);
+        const __m128i enc1 = _mm256_extracti128_si256(enc32, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d0), _mm256_castsi256_si128(out32));
+        d0[16] = (p0 == 16) ? s0[14] : static_cast<uint8_t>(_mm_extract_epi16(enc0, 7) >> 8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d1), _mm256_extracti128_si256(out32, 1));
+        d1[16] = (p1 == 16) ? s1[14] : static_cast<uint8_t>(_mm_extract_epi16(enc1, 7) >> 8);
+    }
+    if (g < groups) {
+        encode_groups_ssse3(tbl, frame_seq, start_group + g,
+                            raw_in + g * kLowEntropyRawGroupBytes, groups - g,
+                            wire_out + g * kLowEntropyWireGroupBytes);
+    }
+}
+
+__attribute__((target("avx2")))
+bool decode_groups_avx2(const LowEntropyTable& tbl,
+                        uint64_t frame_seq,
+                        size_t start_group,
+                        const uint8_t* wire_in,
+                        size_t groups,
+                        uint8_t* raw_out) noexcept {
+    const uint8_t* dtab = tbl.dec_tagged.data();
+    const __m256i dt0 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 0)));
+    const __m256i dt1 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 16)));
+    const __m256i dt2 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 32)));
+    const __m256i dt3 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 48)));
+    const __m256i dt4 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 64)));
+    const __m256i dt5 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 80)));
+    const __m256i dt6 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 96)));
+    const __m256i dt7 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 112)));
+    const __m256i dt8 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 128)));
+    const __m256i dt9 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 144)));
+    const __m256i dt10 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 160)));
+    const __m256i dt11 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 176)));
+    const __m256i dt12 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 192)));
+    const __m256i dt13 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 208)));
+    const __m256i dt14 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 224)));
+    const __m256i dt15 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dtab + 240)));
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i mask7f = _mm256_set1_epi8(0x7F);
+
+    size_t g = 0;
+    for (; g + 2 <= groups; g += 2) {
+        const uint8_t* s0 = wire_in + g * kLowEntropyWireGroupBytes;
+        const uint8_t* s1 = s0 + kLowEntropyWireGroupBytes;
+        uint8_t* d0 = raw_out + g * kLowEntropyRawGroupBytes;
+        uint8_t* d1 = d0 + kLowEntropyRawGroupBytes;
+        const uint8_t p0 = tbl.raw_pos_at(frame_seq, start_group + g);
+        const uint8_t p1 = tbl.raw_pos_at(frame_seq, start_group + g + 1);
+        const uint8_t raw14_0 = s0[p0];
+        const uint8_t raw14_1 = s1[p1];
+
+        const __m256i v0 = _mm256_set_m128i(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0)));
+        const __m256i v1 = _mm256_set_m128i(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + 1)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + 1)));
+        const __m256i keep_lo = _mm256_set_m128i(
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.keep_lo[p1])),
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kSpliceMasks.keep_lo[p0])));
+        const __m256i enc32 = _mm256_blendv_epi8(v1, v0, keep_lo);
+
+        const __m256i lo = _mm256_and_si256(enc32, mask0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(enc32, 4), mask0f);
+
+        __m256i tagged = _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_setzero_si256()),
+                                          _mm256_shuffle_epi8(dt0, lo));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(1)),
+                                     _mm256_shuffle_epi8(dt1, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(2)),
+                                     _mm256_shuffle_epi8(dt2, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(3)),
+                                     _mm256_shuffle_epi8(dt3, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(4)),
+                                     _mm256_shuffle_epi8(dt4, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(5)),
+                                     _mm256_shuffle_epi8(dt5, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(6)),
+                                     _mm256_shuffle_epi8(dt6, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(7)),
+                                     _mm256_shuffle_epi8(dt7, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(8)),
+                                     _mm256_shuffle_epi8(dt8, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(9)),
+                                     _mm256_shuffle_epi8(dt9, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(10)),
+                                     _mm256_shuffle_epi8(dt10, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(11)),
+                                     _mm256_shuffle_epi8(dt11, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(12)),
+                                     _mm256_shuffle_epi8(dt12, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(13)),
+                                     _mm256_shuffle_epi8(dt13, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(14)),
+                                     _mm256_shuffle_epi8(dt14, lo)));
+        tagged = _mm256_or_si256(
+            tagged, _mm256_and_si256(_mm256_cmpeq_epi8(hi, _mm256_set1_epi8(15)),
+                                     _mm256_shuffle_epi8(dt15, lo)));
+
+        if (static_cast<uint32_t>(_mm256_movemask_epi8(tagged)) != 0xFFFFFFFFu) {
+            return false;
+        }
+        const __m256i vals = _mm256_and_si256(tagged, mask7f);
+        const __m128i vals0 = _mm256_castsi256_si128(vals);
+        const __m128i vals1 = _mm256_extracti128_si256(vals, 1);
+
+        pack_8x7_to_56(static_cast<uint64_t>(_mm_cvtsi128_si64(vals0)), d0);
+        pack_8x7_to_56(static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(vals0, 8))), d0 + 7);
+        d0[14] = raw14_0;
+
+        pack_8x7_to_56(static_cast<uint64_t>(_mm_cvtsi128_si64(vals1)), d1);
+        pack_8x7_to_56(static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(vals1, 8))), d1 + 7);
+        d1[14] = raw14_1;
+    }
+    if (g < groups) {
+        return decode_groups_ssse3(tbl, frame_seq, start_group + g,
+                                   wire_in + g * kLowEntropyWireGroupBytes, groups - g,
+                                   raw_out + g * kLowEntropyRawGroupBytes);
     }
     return true;
 }
@@ -520,6 +772,10 @@ void LowEntropyTable::encode_groups(uint64_t frame_seq,
         d[16] = (p == 16) ? s[14] : vgetq_lane_u8(enc16, 15);
     }
 #elif defined(KERLICO_NITROGEN_X86_SSSE3)
+    if (groups >= 2 && cpu_has_avx2()) {
+        encode_groups_avx2(*this, frame_seq, start_group, raw_in, groups, wire_out);
+        return;
+    }
     if (cpu_has_ssse3()) {
         encode_groups_ssse3(*this, frame_seq, start_group, raw_in, groups, wire_out);
         return;
@@ -607,6 +863,9 @@ bool LowEntropyTable::decode_groups(uint64_t frame_seq,
     }
     return true;
 #elif defined(KERLICO_NITROGEN_X86_SSSE3)
+    if (groups >= 2 && cpu_has_avx2()) {
+        return decode_groups_avx2(*this, frame_seq, start_group, wire_in, groups, raw_out);
+    }
     if (cpu_has_ssse3()) {
         return decode_groups_ssse3(*this, frame_seq, start_group, wire_in, groups, raw_out);
     }

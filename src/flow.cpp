@@ -44,9 +44,13 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> in) noexce
     const size_t full = in.size() & ~size_t(7);
     for (size_t off = 0; off < full; off += 8) {
         uint64_t m = 0;
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        std::memcpy(&m, in.data() + off, 8);
+#else
         for (size_t i = 0; i < 8; ++i) {
             m |= uint64_t(in[off + i]) << (8 * i);
         }
+#endif
         v3 ^= m;
         NITROGEN_SIPROUND();
         NITROGEN_SIPROUND();
@@ -239,7 +243,7 @@ uint8_t BoundedFlowCache::pick_slot(uint64_t sig, uint32_t usable_mask) noexcept
             victim = i;
         }
     }
-    set[victim] = Entry{sig, now_tick, chosen};
+        set[victim] = Entry{sig, 0, now_tick, chosen};
     return chosen;
 }
 
@@ -287,6 +291,7 @@ uint8_t BoundedFlowCache::balanced_select_locked(
     }
 
     uint8_t best_slot = 0;
+    bool best_congested = true;
     uint32_t best_flows = UINT32_MAX;
     size_t best_q_bucket = SIZE_MAX;
     uint64_t best_assign_seq = UINT64_MAX;
@@ -296,18 +301,22 @@ uint8_t BoundedFlowCache::balanced_select_locked(
         const uint32_t flows = active_counts[s];
         const size_t q_bytes =
             (queued_bytes_fn != nullptr) ? queued_bytes_fn(queued_bytes_ctx, s) : 0;
+        const bool congested = (q_bytes >= kCongestedQueueBytes);
         const size_t q_bucket = q_bytes >> 16;  // 64 KiB granularity
         const uint64_t last_seq = slot_last_assign_seq_[s];
         const uint64_t score = mix64(sig ^ (uint64_t(s) * 0x9e3779b97f4a7c15ULL));
         const bool better =
             best_slot == 0 ||
-            flows < best_flows ||
-            (flows == best_flows && q_bucket < best_q_bucket) ||
-            (flows == best_flows && q_bucket == best_q_bucket && last_seq < best_assign_seq) ||
-            (flows == best_flows && q_bucket == best_q_bucket && last_seq == best_assign_seq &&
-             score > best_score);
+            (static_cast<int>(congested) < static_cast<int>(best_congested)) ||
+            (congested == best_congested && flows < best_flows) ||
+            (congested == best_congested && flows == best_flows && q_bucket < best_q_bucket) ||
+            (congested == best_congested && flows == best_flows && q_bucket == best_q_bucket &&
+             last_seq < best_assign_seq) ||
+            (congested == best_congested && flows == best_flows && q_bucket == best_q_bucket &&
+             last_seq == best_assign_seq && score > best_score);
         if (better) {
             best_slot = s;
+            best_congested = congested;
             best_flows = flows;
             best_q_bucket = q_bucket;
             best_assign_seq = last_seq;
@@ -348,9 +357,24 @@ uint8_t BoundedFlowCache::pick_slot_balanced(
             if (e.slot >= 1 && e.slot <= kMaxDataSlots &&
                 ((usable_mask & (1u << e.slot)) != 0)) {
                 e.tick = now_tick;
-                // Refresh recency periodically (every 64 packets) to keep active flows tracked.
-                if ((now_tick & 63u) == 0) {
+                if (queued_bytes_fn != nullptr && std::popcount(usable_mask) >= 2 &&
+                    queued_bytes_fn(queued_bytes_ctx, e.slot) >= kCongestedQueueBytes) {
                     const int64_t ts = (now_ns >= 0) ? now_ns : steady_now_ns();
+                    if (e.last_ns > 0 && (ts - e.last_ns) >= kFlowletIdleRebalanceNs) {
+                        const uint8_t reassigned = balanced_select_locked(
+                            sig, usable_mask, queued_bytes_fn, queued_bytes_ctx, ts);
+                        e.slot = reassigned;
+                        e.last_ns = ts;
+                        record_recent_locked(sig, reassigned, ts);
+                        return reassigned;
+                    }
+                    e.last_ns = ts;
+                    return e.slot;
+                }
+                // Refresh recency periodically (every 64 packets) to keep active flows tracked.
+                if ((now_tick & 63u) == 0 || e.last_ns == 0) {
+                    const int64_t ts = (now_ns >= 0) ? now_ns : steady_now_ns();
+                    e.last_ns = ts;
                     record_recent_locked(sig, e.slot, ts);
                 }
                 return e.slot;
@@ -359,6 +383,7 @@ uint8_t BoundedFlowCache::pick_slot_balanced(
             const uint8_t reassigned = balanced_select_locked(
                 sig, usable_mask, queued_bytes_fn, queued_bytes_ctx, ts);
             e.slot = reassigned;
+            e.last_ns = ts;
             e.tick = now_tick;
             record_recent_locked(sig, reassigned, ts);
             return reassigned;
@@ -378,7 +403,7 @@ uint8_t BoundedFlowCache::pick_slot_balanced(
             victim = i;
         }
     }
-    set[victim] = Entry{sig, now_tick, chosen};
+    set[victim] = Entry{sig, ts, now_tick, chosen};
     record_recent_locked(sig, chosen, ts);
     return chosen;
 }

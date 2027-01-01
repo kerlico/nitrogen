@@ -15,13 +15,14 @@
 
 namespace kerlico::nitrogen {
 
-inline constexpr size_t kMaxSlotIpQueuePackets = 2048;
+inline constexpr size_t kMaxSlotIpQueuePackets = 3072;
 inline constexpr size_t kMaxSlotIpQueueBytes = 4 * 1024 * 1024;
 inline constexpr size_t kMaxSlotRecPoolEntries = 512;
 inline constexpr size_t kSlotFairQueueBuckets = 64;
 inline constexpr size_t kMaxControlQueueFrames = 512;
 inline constexpr size_t kReservedBgpAckControlFrames = 64;
 inline constexpr size_t kMaxTxCoalesceRecords = 32;
+inline constexpr size_t kMaxTxSuperWriteFrames = 4;
 inline constexpr int64_t kSlotWriteCongestedNs = 25'000'000LL;
 inline constexpr size_t kSlotQueueCongestedBytes = 512 * 1024;
 
@@ -33,6 +34,16 @@ struct QueuedControlFrame {
 struct QueuedDataRecord {
     uint8_t kind{0};
     std::vector<uint8_t> body;
+};
+
+struct PreparedSlotRecord {
+    QueuedDataRecord rec;
+    uint64_t flow_sig{0};
+};
+
+struct FrameBatchSlice {
+    size_t offset{0};
+    size_t count{0};
 };
 
 // Each bound stream owns its carrier. One reader and one writer use
@@ -76,9 +87,31 @@ struct SlotStream {
     std::atomic<bool> draining{false};
     std::atomic<int64_t> active_write_since_ns{0};
     std::atomic<size_t> atomic_queued_bytes{0};
+    std::atomic<size_t> atomic_queued_packets{0};
     std::atomic<uint64_t> payload_tx_records{0};
     std::atomic<uint64_t> wire_tx_bytes{0};
     std::atomic<int64_t> last_payload_enqueue_ns{0};
+
+    static QueuedDataRecord prepare_data_record(uint8_t kind, std::span<const uint8_t> body) {
+        QueuedDataRecord rec;
+        rec.kind = kind;
+        auto& bufs = tls_rec_cache().bufs;
+        if (!bufs.empty()) {
+            rec.body = std::move(bufs.back());
+            bufs.pop_back();
+        }
+        rec.body.assign(body.begin(), body.end());
+        return rec;
+    }
+
+    static void recycle_local_buffer(std::vector<uint8_t>&& buf) noexcept {
+        if (buf.capacity() == 0 || buf.capacity() > 4096) return;
+        auto& bufs = tls_rec_cache().bufs;
+        if (bufs.size() < ThreadRecCache::kMaxEntries) {
+            buf.clear();
+            bufs.push_back(std::move(buf));
+        }
+    }
 
     bool is_congested(int64_t now) const noexcept {
         if (closed.load(std::memory_order_relaxed) ||
@@ -163,69 +196,87 @@ struct SlotStream {
         if (wake) tx_cv.notify_one();
     }
 
-    bool enqueue_data_record(uint8_t kind,
-                             std::span<const uint8_t> body,
-                             uint64_t flow_sig = 0,
-                             size_t* evicted_out = nullptr) {
+    bool enqueue_prepared_single(QueuedDataRecord&& rec,
+                                 uint64_t flow_sig = 0,
+                                 size_t* evicted_out = nullptr) {
         if (evicted_out != nullptr) *evicted_out = 0;
-        const uint8_t bidx = static_cast<uint8_t>(flow_sig & (kSlotFairQueueBuckets - 1));
         bool wake = false;
         size_t evicted = 0;
         bool refresh_ts = false;
+        bool ok = false;
         {
             std::lock_guard<std::mutex> lock(tx_mu);
             if (closed.load(std::memory_order_relaxed)) {
+                recycle_local_buffer(std::move(rec.body));
                 return false;
             }
-            if (body.size() > kMaxSlotIpQueueBytes) {
-                return false;
-            }
-            // Enforce total slot cap via longest-bucket tail-drop:
-            // - If the arriving flow's own bucket is already the longest (or sole)
-            //   bucket, cleanly tail-drop the arriving packet (zero eviction, preserves
-            //   contiguous in-order delivery for BBRv1 and CUBIC alike).
-            // - If another bully bucket is strictly longer, tail-drop from that bully
-            //   bucket so gentle/new flows are never locked out.
-            while (ip_queue_packets >= kMaxSlotIpQueuePackets ||
-                   ip_queue_bytes + body.size() > kMaxSlotIpQueueBytes) {
-                const int victim = find_longest_bucket_locked();
-                if (victim < 0 || static_cast<uint8_t>(victim) == bidx ||
-                    buckets[static_cast<uint8_t>(victim)].bytes <= buckets[bidx].bytes) {
-                    atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
-                    if (evicted_out != nullptr) *evicted_out = evicted;
-                    return false;
-                }
-                pop_bucket_tail_drop_locked(static_cast<uint8_t>(victim));
-                ++evicted;
-            }
-
-            QueuedDataRecord rec;
-            if (!rec_pool.empty()) {
-                rec = std::move(rec_pool.back());
-                rec_pool.pop_back();
-            }
-            rec.kind = kind;
-            rec.body.assign(body.begin(), body.end());
-            auto& b = buckets[bidx];
-            if (!b.active) {
-                b.active = true;
-                active_buckets.push_back(bidx);
-            }
-            b.queue.push_back(std::move(rec));
-            b.bytes += body.size();
-            ++ip_queue_packets;
-            ip_queue_bytes += body.size();
-            ++enqueue_seq;
-            refresh_ts = (ip_queue_packets == 1) || ((enqueue_seq & 63u) == 0);
+            replenish_tls_cache_locked();
+            ok = enqueue_prepared_locked(std::move(rec), flow_sig, evicted, refresh_ts);
             atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
-            wake = writer_waiting;
+            atomic_queued_packets.store(ip_queue_packets, std::memory_order_relaxed);
+            wake = ok && writer_waiting;
         }
         if (refresh_ts) {
             last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
         }
         if (evicted_out != nullptr) *evicted_out = evicted;
         if (wake) tx_cv.notify_one();
-        return true;
+        return ok;
+    }
+
+    // Enqueues a pre-copied wave of records under one lock acquisition and wakeup.
+    // When `closed` is already set, leaves `items` untouched and sets `*closed_out = true`
+    // so the caller can attempt closed-slot fallback onto a surviving carrier stream.
+    size_t enqueue_prepared_batch(std::span<PreparedSlotRecord> items,
+                                  size_t* dropped_out = nullptr,
+                                  bool* closed_out = nullptr) {
+        if (dropped_out != nullptr) *dropped_out = 0;
+        if (closed_out != nullptr) *closed_out = false;
+        if (items.empty()) return 0;
+        bool wake = false;
+        size_t accepted = 0;
+        size_t dropped = 0;
+        bool refresh_ts = false;
+        {
+            std::lock_guard<std::mutex> lock(tx_mu);
+            if (closed.load(std::memory_order_relaxed)) {
+                if (closed_out != nullptr) *closed_out = true;
+                return 0;
+            }
+            replenish_tls_cache_locked();
+            for (auto& it : items) {
+                size_t evicted = 0;
+                const bool ok =
+                    enqueue_prepared_locked(std::move(it.rec), it.flow_sig, evicted, refresh_ts);
+                dropped += evicted;
+                if (ok) {
+                    ++accepted;
+                } else {
+                    ++dropped;
+                }
+            }
+            atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
+            atomic_queued_packets.store(ip_queue_packets, std::memory_order_relaxed);
+            wake = (accepted > 0) && writer_waiting;
+        }
+        if (refresh_ts) {
+            last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
+        }
+        if (dropped_out != nullptr) *dropped_out = dropped;
+        if (wake) tx_cv.notify_one();
+        return accepted;
+    }
+
+    bool enqueue_data_record(uint8_t kind,
+                             std::span<const uint8_t> body,
+                             uint64_t flow_sig = 0,
+                             size_t* evicted_out = nullptr) {
+        if (evicted_out != nullptr) *evicted_out = 0;
+        if (closed.load(std::memory_order_relaxed) || body.size() > kMaxSlotIpQueueBytes) {
+            return false;
+        }
+        QueuedDataRecord rec = prepare_data_record(kind, body);
+        return enqueue_prepared_single(std::move(rec), flow_sig, evicted_out);
     }
 
     bool enqueue_ip(std::span<const uint8_t> pkt,
@@ -253,6 +304,7 @@ struct SlotStream {
         ip_queue_packets = 0;
         ip_queue_bytes = 0;
         atomic_queued_bytes.store(0, std::memory_order_relaxed);
+        atomic_queued_packets.store(0, std::memory_order_relaxed);
         return out;
     }
 
@@ -264,20 +316,24 @@ struct SlotStream {
 
     // The sole writer waits without the link mutex. Control has priority over
     // slot-zero BGP, then round-robin SFQ IP data across active buckets.
-    Work take_next(const std::atomic<bool>& stopped,
-                   std::optional<QueuedControlFrame>& ctrl,
-                   std::vector<QueuedDataRecord>& data_batch) {
+    Work take_next_multi(const std::atomic<bool>& stopped,
+                         std::optional<QueuedControlFrame>& ctrl,
+                         std::vector<QueuedDataRecord>& data_records,
+                         std::array<FrameBatchSlice, kMaxTxSuperWriteFrames>& frames,
+                         size_t& frame_count,
+                         size_t max_frames = kMaxTxSuperWriteFrames) {
         ctrl.reset();
+        frame_count = 0;
+        max_frames = std::clamp<size_t>(max_frames, 1, kMaxTxSuperWriteFrames);
         std::unique_lock lock(tx_mu);
-        // Recycle previous batch buffers back into the bounded free pool to avoid per-packet malloc.
-        if (!data_batch.empty()) {
-            for (auto& old_rec : data_batch) {
+        if (!data_records.empty()) {
+            for (auto& old_rec : data_records) {
                 if (rec_pool.size() < kMaxSlotRecPoolEntries && old_rec.body.capacity() <= 4096) {
                     old_rec.body.clear();
                     rec_pool.push_back(std::move(old_rec));
                 }
             }
-            data_batch.clear();
+            data_records.clear();
         }
         auto shutting_down = [&] {
             return closed.load(std::memory_order_relaxed) ||
@@ -300,44 +356,65 @@ struct SlotStream {
         }
         if (slot == 0 && bgp_data_ready) return Work::Bgp;
 
-        size_t batch_bytes = 0;
-        size_t spins = 0;
-        const size_t max_spins = kMaxTxCoalesceRecords * 4;
-        while (!active_buckets.empty() && data_batch.size() < kMaxTxCoalesceRecords &&
-               spins < max_spins) {
-            ++spins;
-            const uint8_t bidx = active_buckets.front();
-            active_buckets.pop_front();
-            auto& b = buckets[bidx];
-            if (b.queue.empty()) {
-                b.active = false;
-                continue;
-            }
-
-            const size_t next_need = 3 + b.queue.front().body.size();
-            if (!data_batch.empty() && batch_bytes + next_need > kCarrierMaxPlaintextBytes) {
-                // Re-insert at front so this bucket keeps its turn next batch.
-                active_buckets.push_front(bidx);
+        for (size_t f = 0; f < max_frames; ++f) {
+            if (!ctrl_queue.empty() || (slot == 0 && bgp_data_ready) || active_buckets.empty()) {
                 break;
             }
+            const size_t slice_offset = data_records.size();
+            size_t slice_count = 0;
+            size_t batch_bytes = 0;
+            size_t spins = 0;
+            const size_t max_spins = kMaxTxCoalesceRecords * 4;
+            while (!active_buckets.empty() && slice_count < kMaxTxCoalesceRecords &&
+                   spins < max_spins) {
+                ++spins;
+                const uint8_t bidx = active_buckets.front();
+                active_buckets.pop_front();
+                auto& b = buckets[bidx];
+                if (b.queue.empty()) {
+                    b.active = false;
+                    continue;
+                }
 
-            QueuedDataRecord rec = std::move(b.queue.front());
-            b.queue.pop_front();
-            b.bytes -= rec.body.size();
-            --ip_queue_packets;
-            ip_queue_bytes -= rec.body.size();
-            if (!b.queue.empty()) {
-                active_buckets.push_back(bidx);
-            } else {
-                b.active = false;
+                const size_t next_need = 3 + b.queue.front().body.size();
+                if (slice_count > 0 && batch_bytes + next_need > kCarrierMaxPlaintextBytes) {
+                    active_buckets.push_front(bidx);
+                    break;
+                }
+
+                QueuedDataRecord rec = std::move(b.queue.front());
+                b.queue.pop_front();
+                b.bytes -= rec.body.size();
+                --ip_queue_packets;
+                ip_queue_bytes -= rec.body.size();
+                if (!b.queue.empty()) {
+                    active_buckets.push_back(bidx);
+                } else {
+                    b.active = false;
+                }
+                if (!rec.body.empty()) {
+                    batch_bytes += next_need;
+                    data_records.push_back(std::move(rec));
+                    ++slice_count;
+                }
             }
-            if (!rec.body.empty()) {
-                batch_bytes += next_need;
-                data_batch.push_back(std::move(rec));
+            if (slice_count > 0) {
+                frames[frame_count++] = FrameBatchSlice{slice_offset, slice_count};
+            } else {
+                break;
             }
         }
         atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
+        atomic_queued_packets.store(ip_queue_packets, std::memory_order_relaxed);
         return Work::Data;
+    }
+
+    Work take_next(const std::atomic<bool>& stopped,
+                   std::optional<QueuedControlFrame>& ctrl,
+                   std::vector<QueuedDataRecord>& data_batch) {
+        std::array<FrameBatchSlice, kMaxTxSuperWriteFrames> slices{};
+        size_t slice_cnt = 0;
+        return take_next_multi(stopped, ctrl, data_batch, slices, slice_cnt, /*max_frames=*/1);
     }
 
     // The caller holds the link mutex and supplies a kBgpTxRingCapacity-byte ring.
@@ -362,6 +439,87 @@ struct SlotStream {
     }
 
 private:
+    struct ThreadRecCache {
+        static constexpr size_t kMaxEntries = 64;
+        static constexpr size_t kReplenishBatch = 16;
+        std::vector<std::vector<uint8_t>> bufs;
+        ThreadRecCache() { bufs.reserve(kMaxEntries); }
+    };
+
+    static ThreadRecCache& tls_rec_cache() noexcept {
+        thread_local ThreadRecCache cache;
+        return cache;
+    }
+
+    void replenish_tls_cache_locked() noexcept {
+        auto& bufs = tls_rec_cache().bufs;
+        if (bufs.size() >= ThreadRecCache::kReplenishBatch || rec_pool.empty()) return;
+        const size_t target =
+            std::min<size_t>(ThreadRecCache::kMaxEntries,
+                             bufs.size() + ThreadRecCache::kReplenishBatch);
+        while (bufs.size() < target && !rec_pool.empty()) {
+            QueuedDataRecord recycled = std::move(rec_pool.back());
+            rec_pool.pop_back();
+            if (recycled.body.capacity() > 0 && recycled.body.capacity() <= 4096) {
+                recycled.body.clear();
+                bufs.push_back(std::move(recycled.body));
+            }
+        }
+    }
+
+    bool enqueue_prepared_locked(QueuedDataRecord&& rec,
+                                 uint64_t flow_sig,
+                                 size_t& evicted_out,
+                                 bool& refresh_ts_out) {
+        evicted_out = 0;
+        const size_t body_len = rec.body.size();
+        if (body_len > kMaxSlotIpQueueBytes) {
+            recycle_recorded_locked(std::move(rec));
+            return false;
+        }
+        const uint8_t bidx = static_cast<uint8_t>(flow_sig & (kSlotFairQueueBuckets - 1));
+        // Enforce total slot cap via longest-bucket tail-drop:
+        // - If the arriving flow's own bucket is already the longest (or sole)
+        //   bucket, cleanly tail-drop the arriving packet (zero eviction, preserves
+        //   contiguous in-order delivery for BBRv1 and CUBIC alike).
+        // - If another bully bucket is strictly longer, tail-drop from that bully
+        //   bucket so gentle/new flows are never locked out.
+        while (ip_queue_packets >= kMaxSlotIpQueuePackets ||
+               ip_queue_bytes + body_len > kMaxSlotIpQueueBytes) {
+            const int victim = find_longest_bucket_locked();
+            if (victim < 0 || static_cast<uint8_t>(victim) == bidx ||
+                buckets[static_cast<uint8_t>(victim)].bytes <= buckets[bidx].bytes) {
+                recycle_recorded_locked(std::move(rec));
+                return false;
+            }
+            pop_bucket_tail_drop_locked(static_cast<uint8_t>(victim));
+            ++evicted_out;
+        }
+
+        auto& b = buckets[bidx];
+        if (!b.active) {
+            b.active = true;
+            active_buckets.push_back(bidx);
+        }
+        b.queue.push_back(std::move(rec));
+        b.bytes += body_len;
+        ++ip_queue_packets;
+        ip_queue_bytes += body_len;
+        ++enqueue_seq;
+        if ((ip_queue_packets == 1) || ((enqueue_seq & 63u) == 0)) {
+            refresh_ts_out = true;
+        }
+        return true;
+    }
+
+    void recycle_recorded_locked(QueuedDataRecord&& rec) noexcept {
+        if (rec_pool.size() < kMaxSlotRecPoolEntries && rec.body.capacity() > 0 &&
+            rec.body.capacity() <= 4096) {
+            rec.body.clear();
+            rec_pool.push_back(std::move(rec));
+        }
+    }
+
     struct FairBucket {
         std::deque<QueuedDataRecord> queue;
         size_t bytes{0};

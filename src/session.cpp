@@ -98,14 +98,207 @@ struct WorkerTask {
     CompactThread thread;
 };
 
+struct FastSlotTable {
+    std::array<std::shared_ptr<SlotStream>, kMaxDataSlots + 1> slots{};
+    uint8_t negotiated_count{0};
+    uint16_t mtu{kDefaultLinkMtu};
+    uint32_t usable_mask{0};
+    bool has_session{false};
+    bool data_ready{false};
+    bool use_rel_tx{false};
+    uint64_t rel_epoch{0};
+};
+
+std::atomic<uint64_t> g_next_link_instance_id{1};
+
+// Per-thread staging state active only inside a `PeerLinkTxWave` scope.
+// Holds shared ownership of touched `SlotStream`, `FastSlotTable`, and drop counters
+// (never raw `NitrogenPeerLink*` pointers) and releases all `shared_ptr` references
+// on wave exit so idle threads never retain retired sessions.
+struct TxWaveContext {
+    static constexpr size_t kMaxLinkEntries = 8;
+    static constexpr size_t kFlowHintSlots = 16;
+    static constexpr size_t kMaxSlotBuckets = 16;
+    static constexpr size_t kMaxStagedPerSlot = 32;
+    static constexpr size_t kHeadroomMarginPackets = 192;
+    static constexpr size_t kHeadroomMarginBytes = 256 * 1024;
+
+    struct FlowSlotHint {
+        uint64_t sig{0};
+        uint32_t usable_mask{0};
+        uint8_t slot{0};
+    };
+
+    struct LinkEntry {
+        uint64_t instance_id{0};
+        uint64_t fast_table_gen{0};
+        std::shared_ptr<const FastSlotTable> tbl;
+        std::array<FlowSlotHint, kFlowHintSlots> hints{};
+    };
+
+    struct SlotBucket {
+        std::shared_ptr<SlotStream> slot;
+        std::shared_ptr<const FastSlotTable> tbl;
+        std::shared_ptr<std::atomic<uint64_t>> drops_counter;
+        std::vector<PreparedSlotRecord> records;
+        size_t staged_bytes{0};
+    };
+
+    std::array<LinkEntry, kMaxLinkEntries> links{};
+    size_t link_count{0};
+    std::array<SlotBucket, kMaxSlotBuckets> buckets{};
+    size_t bucket_count{0};
+    bool hook_registered{false};
+
+    static TxWaveContext& tls() noexcept {
+        thread_local TxWaveContext ctx;
+        return ctx;
+    }
+
+    static void flush_hook() noexcept {
+        tls().flush_and_release_all();
+    }
+
+    void ensure_registered() noexcept {
+        if (!hook_registered) {
+            hook_registered = PeerLinkTxWave::register_flush_hook(&TxWaveContext::flush_hook);
+        }
+    }
+
+    static void flush_slot_bucket(SlotBucket& b) noexcept {
+        if (!b.slot || b.records.empty()) {
+            b.records.clear();
+            b.staged_bytes = 0;
+            return;
+        }
+        size_t dropped = 0;
+        bool was_closed = false;
+        b.slot->enqueue_prepared_batch(b.records, &dropped, &was_closed);
+        if (was_closed) {
+            bool migrated = false;
+            if (b.tbl && b.tbl->negotiated_count > 0) {
+                for (uint8_t s = 1; s <= b.tbl->negotiated_count; ++s) {
+                    const auto& cand = b.tbl->slots[s];
+                    if (cand && cand != b.slot &&
+                        !cand->closed.load(std::memory_order_relaxed) &&
+                        !cand->draining.load(std::memory_order_relaxed)) {
+                        size_t fb_dropped = 0;
+                        bool fb_closed = false;
+                        cand->enqueue_prepared_batch(b.records, &fb_dropped, &fb_closed);
+                        if (!fb_closed) {
+                            dropped = fb_dropped;
+                            migrated = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!migrated) {
+                for (auto& it : b.records) {
+                    SlotStream::recycle_local_buffer(std::move(it.rec.body));
+                }
+                dropped = b.records.size();
+            }
+        }
+        if (dropped > 0 && b.drops_counter) {
+            b.drops_counter->fetch_add(dropped, std::memory_order_relaxed);
+        }
+        b.records.clear();
+        b.staged_bytes = 0;
+    }
+
+    void flush_matching_slot(const SlotStream* target) noexcept {
+        for (size_t i = 0; i < bucket_count; ++i) {
+            if (buckets[i].slot.get() == target) {
+                flush_slot_bucket(buckets[i]);
+                return;
+            }
+        }
+    }
+
+    bool try_stage(const std::shared_ptr<SlotStream>& target,
+                   const std::shared_ptr<const FastSlotTable>& tbl,
+                   const std::shared_ptr<std::atomic<uint64_t>>& drops_counter,
+                   uint8_t ip_kind,
+                   std::span<const uint8_t> ip_packet,
+                   uint64_t sig) {
+        if (!hook_registered) return false;
+        if (target->closed.load(std::memory_order_relaxed)) {
+            flush_matching_slot(target.get());
+            return false;
+        }
+        const size_t q_pkts = target->atomic_queued_packets.load(std::memory_order_relaxed);
+        const size_t q_bytes = target->atomic_queued_bytes.load(std::memory_order_relaxed);
+        if (q_pkts + kHeadroomMarginPackets >= kMaxSlotIpQueuePackets ||
+            q_bytes + kHeadroomMarginBytes + ip_packet.size() >= kMaxSlotIpQueueBytes) {
+            // Near queue ceiling: flush prior staged packets in FIFO order and let caller
+            // perform synchronous single-packet admission for exact return status.
+            flush_matching_slot(target.get());
+            return false;
+        }
+
+        SlotBucket* dst = nullptr;
+        for (size_t i = 0; i < bucket_count; ++i) {
+            if (buckets[i].slot.get() == target.get()) {
+                dst = &buckets[i];
+                break;
+            }
+        }
+        if (dst == nullptr) {
+            if (bucket_count >= kMaxSlotBuckets) {
+                flush_slot_bucket(buckets[0]);
+                buckets[0].slot = target;
+                buckets[0].tbl = tbl;
+                buckets[0].drops_counter = drops_counter;
+                dst = &buckets[0];
+            } else {
+                dst = &buckets[bucket_count++];
+                dst->slot = target;
+                dst->tbl = tbl;
+                dst->drops_counter = drops_counter;
+                if (dst->records.capacity() < kMaxStagedPerSlot) {
+                    dst->records.reserve(kMaxStagedPerSlot);
+                }
+            }
+        }
+
+        dst->staged_bytes += ip_packet.size();
+        dst->records.push_back(
+            PreparedSlotRecord{SlotStream::prepare_data_record(ip_kind, ip_packet), sig});
+        if (dst->records.size() >= kMaxStagedPerSlot) {
+            flush_slot_bucket(*dst);
+        }
+        return true;
+    }
+
+    void flush_and_release_all() noexcept {
+        for (size_t i = 0; i < bucket_count; ++i) {
+            flush_slot_bucket(buckets[i]);
+            buckets[i].slot.reset();
+            buckets[i].tbl.reset();
+            buckets[i].drops_counter.reset();
+        }
+        bucket_count = 0;
+        for (size_t i = 0; i < link_count; ++i) {
+            links[i].tbl.reset();
+            links[i].instance_id = 0;
+            links[i].fast_table_gen = 0;
+        }
+        link_count = 0;
+        hook_registered = false;
+    }
+};
+
 class NitrogenPeerLink final : public PeerLink, public BgpByteChannel {
 public:
     NitrogenPeerLink(const LinkSpec& spec, const ValidatedNitrogenConfig& cfg, Stats& stats)
-        : spec_(spec),
+        : instance_id_(g_next_link_instance_id.fetch_add(1, std::memory_order_relaxed)),
+          spec_(spec),
           cfg_(cfg),
           uplink_bytes_counter_(stats.counter_handle("link>>>" + spec.name + ">>>traffic>>>uplink")),
           downlink_bytes_counter_(
               stats.counter_handle("link>>>" + spec.name + ">>>traffic>>>downlink")),
+          tx_queue_drops_ptr_(std::make_shared<std::atomic<uint64_t>>(0)),
           fast_mtu_(cfg.mtu) {
         uint64_t keys[2]{};
         (void)RAND_bytes(reinterpret_cast<uint8_t*>(keys), sizeof(keys));
@@ -167,8 +360,10 @@ public:
         }
 
         try {
-            if (rel_receiver_) rel_receiver_->start();
-            if (rel_sender_ && cfg_.reliability.enabled) rel_sender_->start();
+            if (cfg_.reliability.enabled) {
+                if (rel_receiver_) rel_receiver_->start();
+                if (rel_sender_) rel_sender_->start();
+            }
 
             maint_thread_ = CompactThread([this]() { maintenance_loop(); });
             if (has_listen) {
@@ -190,61 +385,120 @@ public:
     bool send_ip_packet(std::span<const uint8_t> ip_packet, uint32_t flow_hash) override {
         if (stopped_.load(std::memory_order_acquire)) return false;
 
-        auto tbl = load_fast_table();
-        if (!tbl || !tbl->has_session || !tbl->data_ready) return false;
-        if (validate_ip_packet(ip_packet, tbl->mtu) == 0) return false;
+        const bool in_wave = PeerLinkTxWave::active();
+        TxWaveContext::LinkEntry* wave_link = nullptr;
+        std::shared_ptr<const FastSlotTable> owned_tbl;
+        const FastSlotTable* tbl_raw = nullptr;
+
+        if (in_wave) {
+            auto& wctx = TxWaveContext::tls();
+            wctx.ensure_registered();
+            if (wctx.hook_registered) {
+                const uint64_t cur_gen = fast_table_gen_.load(std::memory_order_acquire);
+                for (size_t i = 0; i < wctx.link_count; ++i) {
+                    if (wctx.links[i].instance_id == instance_id_) {
+                        wave_link = &wctx.links[i];
+                        break;
+                    }
+                }
+                if (wave_link == nullptr && wctx.link_count < TxWaveContext::kMaxLinkEntries) {
+                    wave_link = &wctx.links[wctx.link_count++];
+                    wave_link->instance_id = instance_id_;
+                }
+                if (wave_link != nullptr) {
+                    if (!wave_link->tbl || wave_link->fast_table_gen != cur_gen) {
+                        wave_link->tbl = load_fast_table();
+                        wave_link->fast_table_gen = cur_gen;
+                        wave_link->hints.fill({});
+                    }
+                    tbl_raw = wave_link->tbl.get();
+                }
+            }
+        }
+        if (tbl_raw == nullptr) {
+            owned_tbl = load_fast_table();
+            tbl_raw = owned_tbl.get();
+        }
+        if (tbl_raw == nullptr || !tbl_raw->has_session || !tbl_raw->data_ready) return false;
+        const uint8_t ip_kind = validate_ip_packet(ip_packet, tbl_raw->mtu);
+        if (ip_kind == 0) return false;
 
         const uint64_t sig = compute_flow_signature(hash_k0_, hash_k1_, ip_packet, flow_hash);
-        if (tbl->use_rel_tx && rel_sender_) {
+        if (tbl_raw->use_rel_tx && rel_sender_) {
             const uint32_t sig32 = static_cast<uint32_t>(sig ^ (sig >> 32)) | 1u;
-            return rel_sender_->send_packet(ip_packet, sig32, tbl->rel_epoch);
+            return rel_sender_->send_packet(ip_packet, sig32, tbl_raw->rel_epoch);
         }
 
         std::shared_ptr<SlotStream> target;
-        if (tbl->negotiated_count == 0) {
-            target = tbl->slots[0];
+        if (tbl_raw->negotiated_count == 0) {
+            target = tbl_raw->slots[0];
         } else {
-            const uint32_t usable_mask = tbl->usable_mask;
+            const uint32_t usable_mask = tbl_raw->usable_mask;
             if (usable_mask == 0) return false;
             uint8_t idx = 0;
             if (std::popcount(usable_mask) == 1) {
                 idx = static_cast<uint8_t>(std::countr_zero(usable_mask));
             } else {
-                const auto read_slot_qbytes = [](const void* ctx, uint8_t s) noexcept -> size_t {
-                    const auto* t = static_cast<const FastSlotTable*>(ctx);
-                    if (s >= 1 && s <= t->negotiated_count && t->slots[s]) {
-                        return t->slots[s]->atomic_queued_bytes.load(std::memory_order_relaxed);
+                if (wave_link != nullptr && sig != 0) {
+                    const auto& h =
+                        wave_link->hints[static_cast<size_t>(sig & (TxWaveContext::kFlowHintSlots - 1))];
+                    if (h.sig == sig && h.usable_mask == usable_mask &&
+                        h.slot >= 1 && h.slot <= tbl_raw->negotiated_count) {
+                        idx = h.slot;
                     }
-                    return 0;
-                };
-                idx = flow_cache_.pick_slot_balanced(sig, usable_mask, read_slot_qbytes, tbl.get());
+                }
+                if (idx == 0) {
+                    const auto read_slot_qbytes = [](const void* ctx, uint8_t s) noexcept -> size_t {
+                        const auto* t = static_cast<const FastSlotTable*>(ctx);
+                        if (s >= 1 && s <= t->negotiated_count && t->slots[s]) {
+                            return t->slots[s]->atomic_queued_bytes.load(std::memory_order_relaxed);
+                        }
+                        return 0;
+                    };
+                    idx = flow_cache_.pick_slot_balanced(sig, usable_mask, read_slot_qbytes, tbl_raw);
+                    if (wave_link != nullptr && sig != 0 && idx >= 1 &&
+                        idx <= tbl_raw->negotiated_count) {
+                        wave_link->hints[static_cast<size_t>(sig & (TxWaveContext::kFlowHintSlots - 1))] =
+                            TxWaveContext::FlowSlotHint{sig, usable_mask, idx};
+                    }
+                }
             }
-            if (idx < 1 || idx > tbl->negotiated_count) return false;
-            target = tbl->slots[idx];
+            if (idx < 1 || idx > tbl_raw->negotiated_count) return false;
+            target = tbl_raw->slots[idx];
         }
         if (!target) return false;
+
+        if (wave_link != nullptr) {
+            if (TxWaveContext::tls().try_stage(target, wave_link->tbl, tx_queue_drops_ptr_,
+                                               ip_kind, ip_packet, sig)) {
+                return true;
+            }
+        }
+
         size_t dropped_in_slot = 0;
-        if (target->enqueue_ip(ip_packet, sig, &dropped_in_slot)) {
+        QueuedDataRecord prepared = SlotStream::prepare_data_record(ip_kind, ip_packet);
+        if (target->enqueue_prepared_single(std::move(prepared), sig, &dropped_in_slot)) {
             if (dropped_in_slot > 0) {
-                tx_queue_drops_.fetch_add(dropped_in_slot, std::memory_order_relaxed);
+                add_tx_queue_drops(dropped_in_slot);
             }
             return true;
         }
         if (dropped_in_slot > 0) {
-            tx_queue_drops_.fetch_add(dropped_in_slot, std::memory_order_relaxed);
+            add_tx_queue_drops(dropped_in_slot);
         }
         // Only migrate to another slot if `target` concurrently closed. When the assigned
         // slot is live, never spill individual packets onto a different TCP carrier stream.
-        if (target->closed.load(std::memory_order_acquire) && tbl->negotiated_count > 0) {
-            for (uint8_t s = 1; s <= tbl->negotiated_count; ++s) {
-                const auto& cand = tbl->slots[s];
+        if (target->closed.load(std::memory_order_acquire) && tbl_raw->negotiated_count > 0) {
+            for (uint8_t s = 1; s <= tbl_raw->negotiated_count; ++s) {
+                const auto& cand = tbl_raw->slots[s];
                 if (cand && cand != target &&
                     !cand->closed.load(std::memory_order_relaxed) &&
                     !cand->draining.load(std::memory_order_relaxed)) {
                     size_t fb_drops = 0;
-                    const bool ok = cand->enqueue_ip(ip_packet, sig, &fb_drops);
+                    QueuedDataRecord fb_rec = SlotStream::prepare_data_record(ip_kind, ip_packet);
+                    const bool ok = cand->enqueue_prepared_single(std::move(fb_rec), sig, &fb_drops);
                     if (fb_drops > 0) {
-                        tx_queue_drops_.fetch_add(fb_drops, std::memory_order_relaxed);
+                        add_tx_queue_drops(fb_drops);
                     }
                     if (ok) {
                         return true;
@@ -253,7 +507,7 @@ public:
                 }
             }
         }
-        tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+        add_tx_queue_drops(1);
         return false;
     }
 
@@ -484,16 +738,11 @@ public:
 private:
     // Callback helpers
 
-    struct FastSlotTable {
-        std::array<std::shared_ptr<SlotStream>, kMaxDataSlots + 1> slots{};
-        uint8_t negotiated_count{0};
-        uint16_t mtu{kDefaultLinkMtu};
-        uint32_t usable_mask{0};
-        bool has_session{false};
-        bool data_ready{false};
-        bool use_rel_tx{false};
-        uint64_t rel_epoch{0};
-    };
+    void add_tx_queue_drops(uint64_t n) noexcept {
+        if (n > 0 && tx_queue_drops_ptr_) {
+            tx_queue_drops_ptr_->fetch_add(n, std::memory_order_relaxed);
+        }
+    }
 
     std::shared_ptr<const FastSlotTable> load_fast_table() const noexcept {
         while (fast_table_latch_.test_and_set(std::memory_order_acquire)) {
@@ -523,6 +772,7 @@ private:
         }
         fast_table_ = std::move(next);
         fast_table_latch_.clear(std::memory_order_release);
+        fast_table_gen_.fetch_add(1, std::memory_order_release);
     }
 
     void fire_packet_sink(std::span<const uint8_t> pkt) {
@@ -947,13 +1197,13 @@ private:
             return true;
         }
         if (stripe_ordinal == 0 && record_kind == kRecordRelData) {
-            tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+            add_tx_queue_drops(1);
         }
         return false;
     }
 
     // Rescues unsent queued data records from a retiring/failed slot onto surviving live data
-    // carriers when available; counts unrescuable records toward `tx_queue_drops_`.
+    // carriers when available; counts unrescuable records toward `tx_queue_drops_ptr_`.
     void rescue_or_drop_leftover_locked(const std::shared_ptr<SlotStream>& retiring_slot) noexcept {
         if (!retiring_slot) return;
         std::deque<QueuedDataRecord> leftover = retiring_slot->take_leftover_data_records();
@@ -977,7 +1227,7 @@ private:
         }
 
         if (survivors.empty()) {
-            tx_queue_drops_.fetch_add(leftover.size(), std::memory_order_relaxed);
+            add_tx_queue_drops(leftover.size());
             return;
         }
 
@@ -1004,7 +1254,7 @@ private:
             rescued_queue_packets_.fetch_add(rescued, std::memory_order_relaxed);
         }
         if (dropped > 0) {
-            tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
+            add_tx_queue_drops(dropped);
         }
     }
 
@@ -1013,7 +1263,8 @@ private:
         m.congested = compute_all_data_congested_locked(now_ns());
         m.tx_packets = tx_packets_.load(std::memory_order_relaxed);
         m.rx_packets = rx_packets_.load(std::memory_order_relaxed);
-        m.tx_queue_drops = tx_queue_drops_.load(std::memory_order_relaxed);
+        m.tx_queue_drops =
+            tx_queue_drops_ptr_ ? tx_queue_drops_ptr_->load(std::memory_order_relaxed) : 0;
         m.slot_stalls = slot_stalls_.load(std::memory_order_relaxed);
         m.slot_rebinds = slot_rebinds_.load(std::memory_order_relaxed);
         m.rescued_queue_packets = rescued_queue_packets_.load(std::memory_order_relaxed);
@@ -1148,7 +1399,7 @@ private:
                 slots_[s]->active_in_session.store(false, std::memory_order_release);
                 const size_t dropped = slots_[s]->discard_leftover_ip();
                 if (dropped > 0) {
-                    tx_queue_drops_.fetch_add(dropped, std::memory_order_relaxed);
+                    add_tx_queue_drops(dropped);
                 }
                 to_close.push_back(std::move(slots_[s]));
             }
@@ -1340,8 +1591,9 @@ private:
         std::vector<uint8_t> bgp_chunk_buf;
         std::vector<QueuedDataRecord> data_batch;
         std::vector<LogicalRecordView> batch_views;
-        data_batch.reserve(kMaxTxCoalesceRecords);
-        batch_views.reserve(kMaxTxCoalesceRecords);
+        std::array<FrameBatchSlice, kMaxTxSuperWriteFrames> frame_slices{};
+        data_batch.reserve(kMaxTxCoalesceRecords * kMaxTxSuperWriteFrames);
+        batch_views.reserve(kMaxTxCoalesceRecords * kMaxTxSuperWriteFrames);
         const int64_t probe_timeout_ns = int64_t(cfg_.probe_timeout_ms) * kMsToNs;
         uint64_t pending_ping_tok = 0;
 
@@ -1410,8 +1662,18 @@ private:
                 if (!check_tx_frame_budget()) break;
             }
 
+            const uint64_t cur_tx_frames = st->carrier ? st->carrier->tx_frames() : 0;
+            if (cur_tx_frames >= kCarrierHardFrameLimit) {
+                st->request_close();
+                break;
+            }
+            const size_t max_frames = static_cast<size_t>(
+                std::min<uint64_t>(kMaxTxSuperWriteFrames, kCarrierHardFrameLimit - cur_tx_frames));
+
             std::optional<QueuedControlFrame> ctrl;
-            const auto work = st->take_next(stopped_, ctrl, data_batch);
+            size_t frame_count = 0;
+            const auto work = st->take_next_multi(stopped_, ctrl, data_batch, frame_slices,
+                                                  frame_count, max_frames);
             if (work == SlotStream::Work::Closed) break;
 
             if (work == SlotStream::Work::Control) {
@@ -1474,7 +1736,7 @@ private:
                 continue;
             }
 
-            if (!data_batch.empty()) {
+            if (frame_count > 0 && !data_batch.empty()) {
                 batch_views.clear();
                 uint64_t logical_ip_pkts = 0;
                 for (const auto& rec : data_batch) {
@@ -1486,12 +1748,26 @@ private:
                     }
                 }
 
+                bool seal_ok = true;
+                for (size_t f = 0; f < frame_count; ++f) {
+                    const FrameBatchSlice sl = frame_slices[f];
+                    const std::span<const LogicalRecordView> slice_views(
+                        batch_views.data() + sl.offset, sl.count);
+                    if (!st->carrier->append_batch_for_tx(slice_views, err)) {
+                        seal_ok = false;
+                        break;
+                    }
+                }
+                if (!seal_ok) {
+                    st->request_close();
+                    break;
+                }
+
                 size_t wire_bytes = 0;
-                size_t consumed_n = 0;
                 {
                     ScopedWriteTracker wt(st->active_write_since_ns);
-                    const CarrierWriteStatus ws = st->carrier->send_batch(
-                        *st->io, batch_views, &wire_bytes, err, &consumed_n);
+                    const CarrierWriteStatus ws =
+                        st->carrier->flush_pending_tx(*st->io, err, &wire_bytes);
                     if (ws == CarrierWriteStatus::Error) {
                         st->request_close();
                         break;
@@ -1524,7 +1800,28 @@ private:
                 downlink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
             }
 
-            if (!dispatch_inbound_record(st, kind, body_view, local_sink, local_sink_gen)) {
+            bool dispatch_ok = true;
+            {
+                PeerLinkTxWave rx_wave;
+                dispatch_ok =
+                    dispatch_inbound_record(st, kind, body_view, local_sink, local_sink_gen);
+                while (dispatch_ok && st->carrier && st->carrier->has_buffered_plain_records() &&
+                       !stopped_.load(std::memory_order_acquire) &&
+                       !st->closed.load(std::memory_order_acquire)) {
+                    size_t inner_wire = 0;
+                    if (!st->carrier->receive_record_view(*st->io, kind, body_view, &inner_wire,
+                                                          err)) {
+                        dispatch_ok = false;
+                        break;
+                    }
+                    if (inner_wire > 0) {
+                        downlink_bytes_counter_->fetch_add(inner_wire, std::memory_order_relaxed);
+                    }
+                    dispatch_ok =
+                        dispatch_inbound_record(st, kind, body_view, local_sink, local_sink_gen);
+                }
+            }
+            if (!dispatch_ok) {
                 break;
             }
 
@@ -2007,7 +2304,17 @@ private:
                 to_retire.clear();
 
                 if (rel_sender_) rel_sender_->reset_session(new_rel_epoch);
-                if (rel_receiver_) rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
+                if (rel_receiver_) {
+                    rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
+                    if (rel_negotiated) {
+                        try {
+                            rel_receiver_->start();
+                        } catch (const std::exception&) {
+                            io->abort();
+                            return;
+                        }
+                    }
+                }
 
                 bound_stream =
                     make_bound_slot_stream(0, 0, new_rel_epoch, /*single_stream_lowat=*/(neg_count == 0),
@@ -2541,7 +2848,17 @@ private:
         }
 
         if (rel_sender_) rel_sender_->reset_session(new_rel_epoch);
-        if (rel_receiver_) rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
+        if (rel_receiver_) {
+            rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
+            if (rel_negotiated) {
+                try {
+                    rel_receiver_->start();
+                } catch (const std::exception&) {
+                    dialed.stream->abort();
+                    return false;
+                }
+            }
+        }
 
         auto bound_stream = make_bound_slot_stream(
             0, 0, new_rel_epoch, /*single_stream_lowat=*/(neg_count == 0), dialed.sharing,
@@ -3061,10 +3378,12 @@ private:
         }
     }
 
+    const uint64_t instance_id_;
     LinkSpec spec_;
     ValidatedNitrogenConfig cfg_;
     std::shared_ptr<std::atomic<uint64_t>> uplink_bytes_counter_;
     std::shared_ptr<std::atomic<uint64_t>> downlink_bytes_counter_;
+    std::shared_ptr<std::atomic<uint64_t>> tx_queue_drops_ptr_;
 
     uint64_t hash_k0_{0};
     uint64_t hash_k1_{0};
@@ -3128,11 +3447,11 @@ private:
     LinkMetrics metrics_{};
     mutable std::atomic_flag fast_table_latch_ = ATOMIC_FLAG_INIT;
     std::shared_ptr<const FastSlotTable> fast_table_;
+    std::atomic<uint64_t> fast_table_gen_{0};
     std::atomic<bool> fast_data_ready_{false};
     std::atomic<uint16_t> fast_mtu_{kDefaultLinkMtu};
     std::atomic<uint64_t> tx_packets_{0};
     std::atomic<uint64_t> rx_packets_{0};
-    std::atomic<uint64_t> tx_queue_drops_{0};
     std::atomic<uint64_t> slot_stalls_{0};
     std::atomic<uint64_t> slot_rebinds_{0};
     std::atomic<uint64_t> rescued_queue_packets_{0};

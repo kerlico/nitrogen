@@ -52,12 +52,11 @@ namespace {
 class NitrogenSocketStream final : public InboundStream {
 public:
     NitrogenSocketStream(int fd, bool single_stream_lowat) noexcept : fd_(fd) {
-        (void)abort_pipe_.open();
         tune_tcp_socket(fd_);
         if (single_stream_lowat) {
             apply_single_stream_lowat(fd_);
         }
-        set_tcp_socket_timeouts(fd_, /*rcv_ms=*/0, /*snd_ms=*/250);
+        set_tcp_socket_timeouts(fd_, /*rcv_ms=*/100, /*snd_ms=*/250);
     }
 
     ~NitrogenSocketStream() override {
@@ -66,7 +65,6 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
-        abort_pipe_.reset();
     }
 
     NitrogenSocketStream(const NitrogenSocketStream&) = delete;
@@ -76,16 +74,11 @@ public:
         if (capacity == 0) return 0;
         for (;;) {
             if (aborted_.load(std::memory_order_acquire)) return 0;
-            int recv_flags = 0;
-#ifdef MSG_DONTWAIT
-            recv_flags |= MSG_DONTWAIT;
-#endif
-            ssize_t n = ::recv(fd_, buffer, capacity, recv_flags);
+            ssize_t n = ::recv(fd_, buffer, capacity, 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    const int wait_rc = abort_pipe_.wait_readable(fd_, -1);
-                    if (wait_rc <= 0) return 0;
+                    if (aborted_.load(std::memory_order_acquire)) return 0;
                     continue;
                 }
                 throw OpenError(OpenError::Kind::Transport);
@@ -123,7 +116,6 @@ public:
 
     void abort() override {
         if (!aborted_.exchange(true, std::memory_order_acq_rel)) {
-            abort_pipe_.signal();
             if (fd_ >= 0) {
                 (void)::shutdown(fd_, SHUT_RDWR);
             }
@@ -135,7 +127,6 @@ public:
 
 private:
     int fd_{-1};
-    StopPipe abort_pipe_;
     std::atomic<bool> aborted_{false};
 };
 
