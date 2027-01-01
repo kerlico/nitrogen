@@ -12,6 +12,7 @@
 #include <arm_neon.h>
 #elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define KERLICO_NITROGEN_X86_SSSE3 1
+#include <cpuid.h>
 #include <tmmintrin.h>
 #endif
 
@@ -217,11 +218,35 @@ consteval SpliceMasks make_splice_masks() {
 inline constexpr SpliceMasks kSpliceMasks = make_splice_masks();
 #endif
 
+inline uint64_t unpack_56_to_8x7(const uint8_t* __restrict p) noexcept {
+    uint64_t x = uint64_t(p[0]) | (uint64_t(p[1]) << 8) | (uint64_t(p[2]) << 16) |
+                 (uint64_t(p[3]) << 24) | (uint64_t(p[4]) << 32) | (uint64_t(p[5]) << 40) |
+                 (uint64_t(p[6]) << 48);
+    x = (x & 0x000000000FFFFFFFULL) | ((x & 0x00FFFFFFF0000000ULL) << 4);
+    x = (x & 0x00003FFF00003FFFULL) | ((x & 0x0FFFC0000FFFC000ULL) << 2);
+    x = (x & 0x007F007F007F007FULL) | ((x & 0x3F803F803F803F80ULL) << 1);
+    return x;
+}
+
+inline void pack_8x7_to_56(uint64_t w, uint8_t* __restrict out) noexcept {
+    w = (w & 0x007F007F007F007FULL) | ((w & 0x7F007F007F007F00ULL) >> 1);
+    w = (w & 0x00003FFF00003FFFULL) | ((w & 0x3FFF00003FFF0000ULL) >> 2);
+    w = (w & 0x000000000FFFFFFFULL) | ((w & 0x0FFFFFFF00000000ULL) >> 4);
+    out[0] = static_cast<uint8_t>(w);
+    out[1] = static_cast<uint8_t>(w >> 8);
+    out[2] = static_cast<uint8_t>(w >> 16);
+    out[3] = static_cast<uint8_t>(w >> 24);
+    out[4] = static_cast<uint8_t>(w >> 32);
+    out[5] = static_cast<uint8_t>(w >> 40);
+    out[6] = static_cast<uint8_t>(w >> 48);
+}
+
 #if defined(KERLICO_NITROGEN_X86_SSSE3)
 bool cpu_has_ssse3() noexcept {
     static const bool supported = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("ssse3") != 0;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0) return false;
+        return (ecx & bit_SSSE3) != 0;
     }();
     return supported;
 }
@@ -346,29 +371,6 @@ bool decode_groups_ssse3(const LowEntropyTable& tbl,
     return true;
 }
 #endif
-
-inline uint64_t unpack_56_to_8x7(const uint8_t* __restrict p) noexcept {
-    uint64_t x = uint64_t(p[0]) | (uint64_t(p[1]) << 8) | (uint64_t(p[2]) << 16) |
-                 (uint64_t(p[3]) << 24) | (uint64_t(p[4]) << 32) | (uint64_t(p[5]) << 40) |
-                 (uint64_t(p[6]) << 48);
-    x = (x & 0x000000000FFFFFFFULL) | ((x & 0x00FFFFFFF0000000ULL) << 4);
-    x = (x & 0x00003FFF00003FFFULL) | ((x & 0x0FFFC0000FFFC000ULL) << 2);
-    x = (x & 0x007F007F007F007FULL) | ((x & 0x3F803F803F803F80ULL) << 1);
-    return x;
-}
-
-inline void pack_8x7_to_56(uint64_t w, uint8_t* __restrict out) noexcept {
-    w = (w & 0x007F007F007F007FULL) | ((w & 0x7F007F007F007F00ULL) >> 1);
-    w = (w & 0x00003FFF00003FFFULL) | ((w & 0x3FFF00003FFF0000ULL) >> 2);
-    w = (w & 0x000000000FFFFFFFULL) | ((w & 0x0FFFFFFF00000000ULL) >> 4);
-    out[0] = static_cast<uint8_t>(w);
-    out[1] = static_cast<uint8_t>(w >> 8);
-    out[2] = static_cast<uint8_t>(w >> 16);
-    out[3] = static_cast<uint8_t>(w >> 24);
-    out[4] = static_cast<uint8_t>(w >> 32);
-    out[5] = static_cast<uint8_t>(w >> 40);
-    out[6] = static_cast<uint8_t>(w >> 48);
-}
 
 }  // namespace
 
