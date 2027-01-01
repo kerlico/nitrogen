@@ -142,14 +142,21 @@ public:
             return false;
         }
 
-        if (spec_.mode == LinkMode::Listen) {
+        const bool has_listen =
+            (spec_.mode == LinkMode::Listen || spec_.mode == LinkMode::Both);
+        const bool has_dial =
+            (spec_.mode == LinkMode::Dial || spec_.mode == LinkMode::Both);
+
+        if (has_listen) {
             if (spec_.p2p_enabled && !spec_.accept) {
                 error = "link " + spec_.name + ": p2p listener requires accept callback";
                 stop_pipe_.reset();
                 return false;
             }
             if (!spec_.accept) {
-                listener_fd_ = bind_and_listen_tcp(spec_.listen, spec_.port, error);
+                const uint16_t bind_port =
+                    (spec_.listen_port != 0) ? spec_.listen_port : spec_.port;
+                listener_fd_ = bind_and_listen_tcp(spec_.listen, bind_port, error);
                 if (listener_fd_ < 0) {
                     error = "link " + spec_.name + ": " + error;
                     stop_pipe_.reset();
@@ -163,9 +170,10 @@ public:
             if (rel_sender_ && cfg_.reliability.enabled) rel_sender_->start();
 
             maint_thread_ = CompactThread([this]() { maintenance_loop(); });
-            if (spec_.mode == LinkMode::Listen) {
+            if (has_listen) {
                 acceptor_thread_ = CompactThread([this]() { acceptor_loop(); });
-            } else {
+            }
+            if (has_dial) {
                 dialer_thread_ = CompactThread([this]() { dialer_loop(); });
             }
         } catch (const std::exception&) {
@@ -276,10 +284,18 @@ public:
                 }
             }
             pending_ios = candidates_.collect(std::nullopt);
+            if (dial_opening_stream_) {
+                pending_ios.push_back(std::move(dial_opening_stream_));
+            }
+            dial_opening_ = false;
+            session_opening_ = false;
+            OPENSSL_cleanse(dial_opening_nonce_.data(), dial_opening_nonce_.size());
             has_session_ = false;
+            session_is_dialer_ = false;
             negotiated_count_ = 0;
             session_open_.store(false, std::memory_order_release);
             metrics_.state = LinkHealthState::Down;
+            metrics_.active_role = LinkActiveRole::None;
             metrics_.control_up = false;
             metrics_.data_ready = false;
             metrics_.active_data_slots = 0;
@@ -974,17 +990,21 @@ private:
     // Populates `changed_snap` if state/capacity flags changed.
     void update_health_state_locked(std::optional<LinkMetrics>& changed_snap) noexcept {
         const LinkHealthState prev_state = metrics_.state;
+        const LinkActiveRole prev_role = metrics_.active_role;
         const bool prev_ctrl = metrics_.control_up;
         const bool prev_data = metrics_.data_ready;
         const uint16_t prev_slots = metrics_.active_data_slots;
 
         if (!has_session_) {
             metrics_.state = LinkHealthState::Down;
+            metrics_.active_role = LinkActiveRole::None;
             metrics_.control_up = false;
             metrics_.data_ready = false;
             metrics_.active_data_slots = 0;
             metrics_.carrier_sharing = CarrierSharing::Unknown;
         } else {
+            metrics_.active_role =
+                session_is_dialer_ ? LinkActiveRole::Dialer : LinkActiveRole::Listener;
             const bool ctrl_alive =
                 (slots_[0] != nullptr && !slots_[0]->closed.load(std::memory_order_relaxed));
             uint16_t data_cnt = 0;
@@ -1023,8 +1043,9 @@ private:
             recompute_sharing_and_rtt_locked();
         }
 
-        if (metrics_.state != prev_state || metrics_.control_up != prev_ctrl ||
-            metrics_.data_ready != prev_data || metrics_.active_data_slots != prev_slots) {
+        if (metrics_.state != prev_state || metrics_.active_role != prev_role ||
+            metrics_.control_up != prev_ctrl || metrics_.data_ready != prev_data ||
+            metrics_.active_data_slots != prev_slots) {
             changed_snap = snapshot_metrics_locked();
         }
     }
@@ -1044,6 +1065,7 @@ private:
             slot_had_bound_[s] = false;
         }
         has_session_ = false;
+        session_is_dialer_ = false;
         negotiated_reliability_ = false;
         negotiated_count_ = 0;
         ever_had_data_slot_ = false;
@@ -1420,7 +1442,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (slots_[st->slot] != st) return;
-            if (spec_.mode == LinkMode::Dial) {
+            if (session_is_dialer_) {
                 if (!slot_replace_requested_[st->slot]) {
                     slot_replace_requested_[st->slot] = true;
                     wake_dialer = true;
@@ -1477,17 +1499,16 @@ private:
             }
             case kRecordReplace: {
                 if (!body.empty()) return false;
-                if (spec_.mode == LinkMode::Dial) {
-                    bool wake = false;
-                    {
-                        std::lock_guard<std::mutex> lock(mu_);
-                        if (slots_[st->slot] == st && !slot_replace_requested_[st->slot]) {
-                            slot_replace_requested_[st->slot] = true;
-                            wake = true;
-                        }
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (session_is_dialer_ && slots_[st->slot] == st &&
+                        !slot_replace_requested_[st->slot]) {
+                        slot_replace_requested_[st->slot] = true;
+                        wake = true;
                     }
-                    if (wake) wake_dialer();
                 }
+                if (wake) wake_dialer();
                 return true;
             }
             case kRecordBgpData: {
@@ -1727,11 +1748,31 @@ private:
         else ::close(fd);
     }
 
+    // Deterministic tie-breaker for simultaneous LinkMode::Both OPEN collision.
+    // Returns true when the inbound peer's OPEN wins the dialer role over our
+    // in-flight outbound dial attempt.
+    bool inbound_open_wins_collision_locked(
+        const std::array<uint8_t, kCarrierHandshakeNonceBytes>& in_nonce) const noexcept {
+        if (cfg_.carrier.has_static_keys) {
+            return std::memcmp(cfg_.carrier.peer_static_public.data(),
+                               cfg_.carrier.local_static_public.data(),
+                               kCarrierKeyBytes) > 0;
+        }
+        return std::memcmp(in_nonce.data(), dial_opening_nonce_.data(),
+                           kCarrierHandshakeNonceBytes) > 0;
+    }
+
     void handle_listener_candidate(const std::shared_ptr<InboundStream>& io,
                                    CandidateGuard& guard) {
         std::string err;
         auto carrier_sess = std::make_unique<CarrierSession>();
-        if (!carrier_server_handshake(cfg_.carrier, *io, *carrier_sess, err)) {
+        std::array<uint8_t, kCarrierHandshakeNonceBytes> peer_nonce_i{};
+        struct NonceScrub {
+            std::array<uint8_t, kCarrierHandshakeNonceBytes>& buf;
+            ~NonceScrub() { OPENSSL_cleanse(buf.data(), buf.size()); }
+        } peer_nonce_scrub{peer_nonce_i};
+
+        if (!carrier_server_handshake(cfg_.carrier, *io, *carrier_sess, err, &peer_nonce_i)) {
             io->abort();
             return;
         }
@@ -1748,6 +1789,7 @@ private:
         std::vector<std::shared_ptr<SlotStream>> to_retire;
         std::optional<LinkMetrics> state_snap;
         bool fire_bgp = false;
+        bool notify_dialer = false;
 
         // Serialize admission/cutover across concurrent candidates.
         {
@@ -1779,14 +1821,48 @@ private:
                 const uint8_t neg_count = std::min(dialer_count, cfg_.effective_streams);
                 const uint16_t neg_mtu = std::min(dialer_mtu, cfg_.mtu);
 
+                struct SessionOpeningGuard {
+                    NitrogenPeerLink* self;
+                    bool armed{false};
+                    ~SessionOpeningGuard() {
+                        if (!armed) return;
+                        {
+                            std::lock_guard<std::mutex> lock(self->mu_);
+                            self->session_opening_ = false;
+                        }
+                        self->wake_dialer();
+                    }
+                    void disarm() noexcept { armed = false; }
+                } opening_guard{this, false};
+
+                std::shared_ptr<InboundStream> superseded_dial;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
+                    if (stopping_ || stopped_.load(std::memory_order_relaxed) || session_opening_) {
+                        io->abort();
+                        return;
+                    }
                     // A new OPEN cannot displace an active session whose control stream is live.
                     if (has_session_ && slots_[0] != nullptr &&
                         !slots_[0]->closed.load(std::memory_order_relaxed)) {
                         io->abort();
                         return;
                     }
+                    if (!has_session_ && dial_opening_) {
+                        if (!inbound_open_wins_collision_locked(peer_nonce_i)) {
+                            io->abort();
+                            return;
+                        }
+                        superseded_dial = std::move(dial_opening_stream_);
+                        dial_opening_ = false;
+                        OPENSSL_cleanse(dial_opening_nonce_.data(), dial_opening_nonce_.size());
+                    }
+                    session_opening_ = true;
+                    opening_guard.armed = true;
+                }
+                if (superseded_dial) {
+                    superseded_dial->abort();
+                    superseded_dial.reset();
                 }
 
                 uint8_t ok_body[20];
@@ -1837,7 +1913,10 @@ private:
                         io->abort();
                         return;
                     }
+                    session_opening_ = false;
+                    opening_guard.disarm();
                     has_session_ = true;
+                    session_is_dialer_ = false;
                     negotiated_reliability_ = rel_negotiated;
                     active_sid_ = new_sid;
                     negotiated_count_ = neg_count;
@@ -1857,6 +1936,7 @@ private:
                     session_open_.store(true, std::memory_order_release);
                     update_health_state_locked(state_snap);
                     fire_bgp = true;
+                    notify_dialer = true;
                 }
             } else if (first_kind == kRecordAttach) {
                 if (first_body.size() != 33) {
@@ -1881,6 +1961,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
+                        session_is_dialer_ ||
                         CRYPTO_memcmp(req_sid, active_sid_.data(), 16) != 0) {
                         io->abort();
                         return;
@@ -1965,6 +2046,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
+                        session_is_dialer_ ||
                         CRYPTO_memcmp(req_sid, active_sid_.data(), 16) != 0) {
                         if (fenced_slot0) {
                             rescue_or_drop_leftover_locked(fenced_slot0);
@@ -2006,6 +2088,9 @@ private:
         for (auto& old_s : to_retire) {
             old_s->request_close();
         }
+        if (notify_dialer) {
+            wake_dialer();
+        }
         if (state_snap.has_value()) {
             fire_state_callback(*state_snap);
         }
@@ -2036,8 +2121,11 @@ private:
     void sleep_dialer_ms(int64_t ms) {
         if (ms <= 0 || stopped_.load(std::memory_order_acquire)) return;
         std::unique_lock<std::mutex> lock(dialer_wait_mu_);
-        dialer_cv_.wait_for(lock, std::chrono::milliseconds(ms),
-                            [this]() { return stopped_.load(std::memory_order_relaxed); });
+        dialer_cv_.wait_for(lock, std::chrono::milliseconds(ms), [this]() {
+            if (stopped_.load(std::memory_order_relaxed)) return true;
+            std::lock_guard<std::mutex> mlock(mu_);
+            return has_session_;
+        });
     }
 
     void dialer_loop() {
@@ -2045,6 +2133,8 @@ private:
 
         while (!stopped_.load(std::memory_order_acquire)) {
             bool session_exists = false;
+            bool active_dialer = false;
+            bool opening_busy = false;
             bool need_slot0 = false;
             uint8_t target_data_slot = 0;
             std::string pinned_ep;
@@ -2052,8 +2142,10 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 session_exists = has_session_;
+                active_dialer = session_is_dialer_;
+                opening_busy = session_opening_;
                 pinned_ep = pinned_endpoint_;
-                if (session_exists) {
+                if (session_exists && active_dialer) {
                     if (!slots_[0] || slots_[0]->closed.load(std::memory_order_relaxed) ||
                         slot_replace_requested_[0]) {
                         need_slot0 = true;
@@ -2070,7 +2162,25 @@ private:
             }
 
             if (!session_exists) {
+                if (opening_busy) {
+                    std::unique_lock<std::mutex> wlock(dialer_wait_mu_);
+                    dialer_cv_.wait_for(wlock, std::chrono::milliseconds(20), [this]() {
+                        if (stopped_.load(std::memory_order_relaxed)) return true;
+                        std::lock_guard<std::mutex> lock(mu_);
+                        return has_session_ || !session_opening_;
+                    });
+                    continue;
+                }
                 if (dial_and_open_new_session()) {
+                    backoff_ms = 50;
+                    continue;
+                }
+                bool peer_established = false;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    peer_established = has_session_;
+                }
+                if (peer_established) {
                     backoff_ms = 50;
                     continue;
                 }
@@ -2080,7 +2190,7 @@ private:
                 continue;
             }
 
-            if (need_slot0) {
+            if (active_dialer && need_slot0) {
                 if (dial_and_attach_slot(0, pinned_ep)) {
                     backoff_ms = 50;
                     continue;
@@ -2096,7 +2206,7 @@ private:
                 continue;
             }
 
-            if (target_data_slot >= 1) {
+            if (active_dialer && target_data_slot >= 1) {
                 if (dial_and_attach_slot(target_data_slot, pinned_ep)) {
                     backoff_ms = 50;
                     continue;
@@ -2106,13 +2216,15 @@ private:
                 continue;
             }
 
-            // All configured slots are bound and healthy; wait for work.
+            // Either all configured slots are healthy (when we are the dialer) or the
+            // remote peer currently owns the active session; wait for state change.
             backoff_ms = 50;
             std::unique_lock<std::mutex> wlock(dialer_wait_mu_);
             dialer_cv_.wait_for(wlock, std::chrono::milliseconds(100), [this]() {
                 if (stopped_.load(std::memory_order_relaxed)) return true;
                 std::lock_guard<std::mutex> lock(mu_);
-                if (!has_session_) return true;
+                if (!has_session_) return !session_opening_;
+                if (!session_is_dialer_) return false;
                 if (!slots_[0] || slots_[0]->closed.load(std::memory_order_relaxed) ||
                     slot_replace_requested_[0]) {
                     return true;
@@ -2202,8 +2314,48 @@ private:
             register_candidate_watch(dialed.stream, now_ns() + kHandshakeDeadlineNs);
         CandidateGuard guard(candidates_, mu_, watch_id);
 
+        std::array<uint8_t, kCarrierHandshakeNonceBytes> nonce_i{};
+        (void)RAND_bytes(nonce_i.data(), nonce_i.size());
+        struct NonceScrub {
+            std::array<uint8_t, kCarrierHandshakeNonceBytes>& buf;
+            ~NonceScrub() { OPENSSL_cleanse(buf.data(), buf.size()); }
+        } nonce_scrub{nonce_i};
+
+        struct DialOpenGuard {
+            NitrogenPeerLink* self;
+            std::shared_ptr<InboundStream> stream;
+            bool armed{false};
+            ~DialOpenGuard() {
+                if (!armed) return;
+                std::lock_guard<std::mutex> lock(self->mu_);
+                if (self->dial_opening_ && self->dial_opening_stream_ == stream) {
+                    self->dial_opening_ = false;
+                    self->dial_opening_stream_.reset();
+                    OPENSSL_cleanse(self->dial_opening_nonce_.data(),
+                                    self->dial_opening_nonce_.size());
+                }
+            }
+            void disarm() noexcept { armed = false; }
+        } dial_guard{this, dialed.stream, false};
+
+        // Pre-M1 registration invariant: publish `dial_opening_nonce_` before sending
+        // `M1` so any concurrent inbound OPEN observes the exact same nonce pair.
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_ || stopped_.load(std::memory_order_relaxed) ||
+                has_session_ || session_opening_) {
+                dialed.stream->abort();
+                return false;
+            }
+            dial_opening_ = true;
+            dial_opening_nonce_ = nonce_i;
+            dial_opening_stream_ = dialed.stream;
+            dial_guard.armed = true;
+        }
+
         auto carrier_sess = std::make_unique<CarrierSession>();
-        if (!carrier_client_handshake(cfg_.carrier, *dialed.stream, *carrier_sess, err)) {
+        if (!carrier_client_handshake(cfg_.carrier, *dialed.stream, *carrier_sess, err,
+                                      &nonce_i)) {
             dialed.stream->abort();
             return false;
         }
@@ -2241,26 +2393,37 @@ private:
             return false;
         }
 
+        struct SessionOpeningGuard {
+            NitrogenPeerLink* self;
+            bool armed{false};
+            ~SessionOpeningGuard() {
+                if (!armed) return;
+                std::lock_guard<std::mutex> lock(self->mu_);
+                self->session_opening_ = false;
+            }
+            void disarm() noexcept { armed = false; }
+        } opening_guard{this, false};
+
         const bool rel_negotiated =
             cfg_.reliability.enabled && ((ack_flags & kOpenFlagReliabilityV1) != 0);
         uint64_t new_rel_epoch = 0;
-        std::vector<std::shared_ptr<SlotStream>> stale_to_close;
         std::optional<LinkMetrics> state_snap;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (stopping_ || stopped_.load(std::memory_order_relaxed)) {
+            if (stopping_ || stopped_.load(std::memory_order_relaxed) ||
+                has_session_ || session_opening_ ||
+                !dial_opening_ || dial_opening_stream_ != dialed.stream) {
                 dialed.stream->abort();
                 return false;
             }
-            if (has_session_) {
-                tear_down_session_locked(stale_to_close, state_snap);
-            }
+            dial_opening_ = false;
+            dial_opening_stream_.reset();
+            OPENSSL_cleanse(dial_opening_nonce_.data(), dial_opening_nonce_.size());
+            dial_guard.disarm();
+            session_opening_ = true;
+            opening_guard.armed = true;
             new_rel_epoch = ++active_rel_epoch_;
         }
-        for (auto& s : stale_to_close) {
-            s->request_close();
-        }
-        stale_to_close.clear();
 
         if (rel_sender_) rel_sender_->reset_session(new_rel_epoch);
         if (rel_receiver_) rel_receiver_->reset_session(neg_mtu, new_rel_epoch);
@@ -2274,7 +2437,10 @@ private:
                 dialed.stream->abort();
                 return false;
             }
+            session_opening_ = false;
+            opening_guard.disarm();
             has_session_ = true;
+            session_is_dialer_ = true;
             negotiated_reliability_ = rel_negotiated;
             active_sid_ = sid;
             pinned_endpoint_ = dialed.endpoint_name;
@@ -2317,7 +2483,7 @@ private:
         bool gen_exhausted = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (!has_session_) return false;
+            if (!has_session_ || !session_is_dialer_) return false;
             if (slot > 0 && (negotiated_count_ == 0 || slot > negotiated_count_)) return false;
             if (slot_next_dial_gen_[slot] == UINT64_MAX) {
                 // Generation counter exhaustion ends the session; never wrap.
@@ -2373,7 +2539,8 @@ private:
         std::shared_ptr<SlotStream> old_slot0;
         if (slot == 0) {
             std::lock_guard<std::mutex> lock(mu_);
-            if (!has_session_ || CRYPTO_memcmp(sid.data(), active_sid_.data(), 16) != 0) {
+            if (!has_session_ || !session_is_dialer_ ||
+                CRYPTO_memcmp(sid.data(), active_sid_.data(), 16) != 0) {
                 dialed.stream->abort();
                 return false;
             }
@@ -2440,6 +2607,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
+                !session_is_dialer_ ||
                 CRYPTO_memcmp(sid.data(), active_sid_.data(), 16) != 0) {
                 if (old_slot0) {
                     rescue_or_drop_leftover_locked(old_slot0);
@@ -2604,7 +2772,7 @@ private:
                         // Soft key time / frame bound.
                         if (now >= st->soft_rekey_deadline_ns ||
                             (st->carrier && st->carrier->soft_frame_limit_reached())) {
-                            if (spec_.mode == LinkMode::Dial) {
+                            if (session_is_dialer_) {
                                 if (!slot_replace_requested_[s]) {
                                     slot_replace_requested_[s] = true;
                                     wake_dialer = true;
@@ -2787,6 +2955,11 @@ private:
     bool stopping_{false};
     CandidateRegistry candidates_;
     bool has_session_{false};
+    bool session_is_dialer_{false};
+    bool session_opening_{false};
+    bool dial_opening_{false};
+    std::array<uint8_t, kCarrierHandshakeNonceBytes> dial_opening_nonce_{};
+    std::shared_ptr<InboundStream> dial_opening_stream_;
     bool negotiated_reliability_{false};
     bool ever_had_data_slot_{false};
     uint64_t active_rel_epoch_{0};

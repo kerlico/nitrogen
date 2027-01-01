@@ -87,7 +87,7 @@ bool validate_nitrogen_link_spec(const LinkSpec& spec,
                                  ValidatedNitrogenConfig* parsed_out,
                                  std::string& error);
 
-/// Creates and starts a running `NitrogenPeerLink` (`Dial` or `Listen`).
+/// Creates and starts a running `NitrogenPeerLink` (`Dial`, `Listen`, or `Both`).
 std::unique_ptr<PeerLink> create_nitrogen_peer_link(const LinkSpec& spec,
                                                     Stats& stats,
                                                     std::string& error);

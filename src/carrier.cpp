@@ -1672,10 +1672,12 @@ bool read_m1_or_drain_probe(const CarrierLinkConfig& cfg,
 
 }  // namespace
 
-bool carrier_client_handshake(const CarrierLinkConfig& cfg,
-                              InboundStream& io,
-                              CarrierSession& out,
-                              std::string& error) {
+bool carrier_client_handshake(
+    const CarrierLinkConfig& cfg,
+    InboundStream& io,
+    CarrierSession& out,
+    std::string& error,
+    const std::array<uint8_t, kCarrierHandshakeNonceBytes>* preset_nonce_i) {
     if (!cfg.root_ready) {
         error = "carrier root key not initialized";
         return false;
@@ -1686,7 +1688,11 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
     X25519_keypair(E_i, e_i);
 
     uint8_t nonce_i[16]{};
-    (void)RAND_bytes(nonce_i, sizeof(nonce_i));
+    if (preset_nonce_i != nullptr) {
+        std::memcpy(nonce_i, preset_nonce_i->data(), sizeof(nonce_i));
+    } else {
+        (void)RAND_bytes(nonce_i, sizeof(nonce_i));
+    }
 
     auto scrub_init = [&]() noexcept {
         OPENSSL_cleanse(e_i, sizeof(e_i));
@@ -1783,10 +1789,12 @@ bool carrier_client_handshake(const CarrierLinkConfig& cfg,
     return true;
 }
 
-bool carrier_server_handshake(const CarrierLinkConfig& cfg,
-                              InboundStream& io,
-                              CarrierSession& out,
-                              std::string& error) {
+bool carrier_server_handshake(
+    const CarrierLinkConfig& cfg,
+    InboundStream& io,
+    CarrierSession& out,
+    std::string& error,
+    std::array<uint8_t, kCarrierHandshakeNonceBytes>* initiator_nonce_out) {
     if (!cfg.root_ready) {
         error = "carrier root key not initialized";
         return false;
@@ -1883,6 +1891,12 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
         fast_random_bytes(m2_plain.data() + 65, inner_pad_r);
     }
 
+    std::array<uint8_t, kCarrierHandshakeNonceBytes> nonce_copy = nonce_i;
+    struct NonceCopyScrub {
+        std::array<uint8_t, kCarrierHandshakeNonceBytes>& buf;
+        ~NonceCopyScrub() { OPENSSL_cleanse(buf.data(), buf.size()); }
+    } nonce_copy_scrub{nonce_copy};
+
     uint8_t info_m2[13 + 16] = {'k', 'e', 'r', 'l', 'i', 'c', 'o', '/', 'n', '2', '/', 'm', '2'};
     std::memcpy(info_m2 + 13, nonce_i.data(), 16);
     OPENSSL_cleanse(nonce_i.data(), nonce_i.size());
@@ -1901,6 +1915,9 @@ bool carrier_server_handshake(const CarrierLinkConfig& cfg,
         return false;
     }
 
+    if (initiator_nonce_out != nullptr) {
+        *initiator_nonce_out = nonce_copy;
+    }
     out.adopt(std::move(hs_out));
     return true;
 }

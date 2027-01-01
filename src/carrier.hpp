@@ -335,17 +335,24 @@ private:
 };
 
 /// Executes Initiator `M1 -> M2` 1-RTT PFS handshake over `io`.
-bool carrier_client_handshake(const CarrierLinkConfig& cfg,
-                              InboundStream& io,
-                              CarrierSession& out,
-                              std::string& error);
+/// When `preset_nonce_i` is non-null, uses it as the 16-byte initiator nonce.
+bool carrier_client_handshake(
+    const CarrierLinkConfig& cfg,
+    InboundStream& io,
+    CarrierSession& out,
+    std::string& error,
+    const std::array<uint8_t, kCarrierHandshakeNonceBytes>* preset_nonce_i = nullptr);
 
 /// Executes Responder `M1 -> anti-replay -> M2` handshake over `io`.
 /// Enters unified randomized zero-response probe drain on any short, invalid,
 /// unauthenticated, or replayed input so probes observe zero response or timing cliff.
-bool carrier_server_handshake(const CarrierLinkConfig& cfg,
-                              InboundStream& io,
-                              CarrierSession& out,
-                              std::string& error);
+/// When `initiator_nonce_out` is non-null and the handshake succeeds, writes the
+/// authenticated 16-byte peer initiator nonce from `M1`.
+bool carrier_server_handshake(
+    const CarrierLinkConfig& cfg,
+    InboundStream& io,
+    CarrierSession& out,
+    std::string& error,
+    std::array<uint8_t, kCarrierHandshakeNonceBytes>* initiator_nonce_out = nullptr);
 
 }  // namespace kerlico::nitrogen

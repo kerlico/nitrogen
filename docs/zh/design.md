@@ -160,6 +160,8 @@ stateDiagram-v2
 
 首次失去 `slot = 0` 时开始计算 `fastFailoverMs` 时限。重试不会延长时限。多流会话需至少保留一个可用的数据槽位才能恢复。
 
+`"both"` 模式下，链路同时运行监听与拨号线程。若双方在尚未建链时并发发起 `OPEN`，配置 X25519 静态密钥时公钥字典序较大的一方胜出，仅使用 PSK 时已认证 `M1` 中 16 字节 `nonce_i` 较大的一方胜出；胜方担任当前会话的拨号端并负责数据槽位接入与软换钥替换，败方中止自身出站尝试并接受对端入站 `OPEN`。会话彻底断开后，双方重新启动拨号。
+
 ## 6. 数据面
 
 每个已绑定的 `SlotStream` 有一个接收线程和一个归其所有的发送线程，两者均使用 `1 MiB` 栈的 `CompactThread`，各自独占密码状态。直连 TCP 套接字采用 `tune_tcp_socket`（`TCP_NODELAY`、`SO_NOSIGPIPE` 和可用时的内核 BBR）。`streams == 0` 时，`TCP_NOTSENT_LOWAT` 上限为 `64 KiB`。必要时，直连流 I/O 通过 `poll` 等待。
@@ -187,11 +189,12 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `mode` | 字符串 | 必填 | `"dial"` 或 `"listen"` |
-| `address` / `listen` | 字符串 | 未启用 `p2p` 时必填 | 拨号目标主机名、IP 或监听端 IP 字面量 |
-| `port` | 数值 | 未启用 `p2p` 时必填 | `1..65535`，启用 `p2p` 时可以为 `0` 或省略 |
-| `allowFrom` | 字符串数组 | — | 可选的源地址允许列表，支持 IPv4、IPv6、映射为 IPv6 的 IPv4 地址（`::ffff:a.b.c.d`）字面量及 CIDR。仅适用于 `"listen"` 模式，直连 TCP 和 `p2p` 监听端均在创建握手线程前检查 |
-| `via` | 字符串 | — | `"landing"` 或 `"landing:<name>"`，仅限 `"dial"`，不能与 `p2p` 并用 |
+| `mode` | 字符串 | 未启用 `p2p` 时可省略推断 | `"both"`、`"dial"` 或 `"listen"`。非 P2P 链路省略时，同时设置 `listen` 与 `address` 推断为 `"both"`，仅设 `address` 推断为 `"dial"`，仅设 `listen` 推断为 `"listen"`。启用 `p2p` 时必须显式指定 `"dial"` 或 `"listen"` |
+| `address` / `listen` | 字符串 | 按模式必填（启用 `p2p` 时除外） | 拨号目标主机名或 IP（`"dial"` 与 `"both"`）及监听端 IP 字面量（`"listen"` 与 `"both"`） |
+| `port` | 数值 | 未启用 `p2p` 时必填 | `1..65535`，启用 `p2p` 时可以为 `0` 或省略。在 `"dial"` 与 `"both"` 中为对端目标端口，在 `"listen"` 中为本机监听端口 |
+| `listenPort` | 数值 | `port` | 可选的 `1..65535` 本机监听端口，用于 `"both"`（省略时默认等于 `port`）或 `"listen"`（与 `port` 同设时须一致），`"dial"` 模式禁止设置 |
+| `allowFrom` | 字符串数组 | — | 可选的源地址允许列表，支持 IPv4、IPv6、映射为 IPv6 的 IPv4 地址（`::ffff:a.b.c.d`）字面量及 CIDR。适用于 `"listen"` 和 `"both"` 模式，在直连 TCP 和 `p2p` 入站监听创建握手线程前检查 |
+| `via` | 字符串 | — | `"landing"` 或 `"landing:<name>"`，用于 `"dial"` 和 `"both"` 的出站拨号，不能与 `p2p` 并用 |
 | `p2p` | 对象 | — | 可选的上游辅助双栈 IPv6 / NAT1 / DDNS P2P 打洞配置 |
 | `streams` | 数值 | `4` | `0` 表示共用一条 TCP 流（`keepaliveSec = 60, holdTimeSec = 180`），`1..16` 表示开设 `slot = 0` 和 `streams` 个数据槽位（`keepaliveSec = 30, holdTimeSec = 90`） |
 | `mtu` | 数值 | `1360` | 内层 IP MTU 范围为 `1280..9000`，协商结果为 `min(dialer, listener)` |
@@ -248,7 +251,7 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 | `nitrogen_carrier_and_session` | `CarrierReplayCache` 处理时钟回退、`UINT64_MAX` 和三桶保留 `600 s`。小于 `160 B` 与不小于 `160 B` 的输入使用相同的静默读取时限。 |
 | `nitrogen_carrier_and_session` | 部分写入返回 `Again` 后不重复发送、`rx_failed_` 持续生效、双栈 `allowFrom` 对 `::ffff:` 和 `::/0` 的匹配，以及建连期间或刚建连时立即拒绝连接 |
 | `nitrogen_carrier_and_session` | `slot = 0` 无中断重连时 `256 KiB` BGP 接收环饱和、`0600` 文件权限、密钥脱敏和文件描述符数量守恒 |
-| `nitrogen_link_e2e` | 单流 `pskFile` 链路（`streams: 0`）、多流混合 `X25519 + pskFile` 链路（`streams: 2`）、3 台服务器经上游辅助的 NAT1/IPv6 P2P 打洞建立横向 BGP 邻接（`p2pAssist` 和 `links.<name>.p2p`），以及 P2P 监听端执行 `allowFrom` |
+| `nitrogen_link_e2e` | 单流 `pskFile` 链路（`streams: 0`）、多流混合 `X25519 + pskFile` 链路（`streams: 2`）、3 台服务器经上游辅助的 NAT1/IPv6 P2P 打洞建立横向 BGP 邻接（`p2pAssist` 和 `links.<name>.p2p`）、P2P 监听端执行 `allowFrom`，以及对称 `"both"` 碰撞消解、反向自愈、入站 `allowFrom` 和无损软换钥 |
 | `nitrogen_reliability` | `GF(2^8)` 半字节拆分 SIMD 与多项式参考实现对照、变长 Cauchy RS 矩阵恢复 4 个擦除分片、双槽位 `450 ms` TCP 冻结故障注入（丢包率 `0%`，恢复时间 `< 5 ms`）、`5 ms` 缺口超时和 `jitterBufferMs` 截止时间刷新、`seen_bitmap_` 在非 64 位对齐的 `+65,500..65,535` 处回绕、拒绝 `UINT64_MAX` 和超大 `seq` 拒绝服务输入、自适应 `1+1` PRP 与 Cauchy FEC、多落地 `stripeLandings` 和 `slot = 0` 无中断故障切换 |
 
 ## 10. 性能

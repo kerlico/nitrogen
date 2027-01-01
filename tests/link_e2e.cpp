@@ -13,6 +13,7 @@
 #undef NDEBUG
 #endif
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
@@ -830,6 +831,392 @@ void test_p2p_listener_allow_from_enforcement() {
     ::unlink(f_assist.c_str());
 }
 
+void test_both_mode_static_key_collision_resolution() {
+    const uint16_t port_a = pick_free_tcp_port();
+    uint16_t port_b = pick_free_tcp_port();
+    while (port_b == port_a) port_b = pick_free_tcp_port();
+
+    uint8_t priv_a[32]{}, pub_a[32]{};
+    uint8_t priv_b[32]{}, pub_b[32]{};
+    X25519_keypair(pub_a, priv_a);
+    X25519_keypair(pub_b, priv_b);
+
+    // Ensure `a` has the lexicographically higher public key so the expected
+    // deterministic collision winner is predictable.
+    if (std::memcmp(pub_a, pub_b, 32) < 0) {
+        std::swap_ranges(priv_a, priv_a + 32, priv_b);
+        std::swap_ranges(pub_a, pub_a + 32, pub_b);
+    }
+    assert(std::memcmp(pub_a, pub_b, 32) > 0);
+
+    const std::string f_priv_a =
+        write_secret_file("/tmp/n2_both_static_a_" + std::to_string(::getpid()) + ".key",
+                          b64_encode(priv_a) + "\n");
+    const std::string f_priv_b =
+        write_secret_file("/tmp/n2_both_static_b_" + std::to_string(::getpid()) + ".key",
+                          b64_encode(priv_b) + "\n");
+
+    const auto& mod = modules::nitrogen();
+    Stats stats_a, stats_b;
+
+    LinkSpec spec_a;
+    spec_a.name = "both-static-a";
+    spec_a.protocol = "nitrogen";
+    spec_a.mode = LinkMode::Both;
+    spec_a.listen = "127.0.0.1";
+    spec_a.listen_port = port_a;
+    spec_a.address = "127.0.0.1";
+    spec_a.port = port_b;
+    spec_a.streams = 2;
+    spec_a.streams_explicit = true;
+    spec_a.settings = {
+        {"linkId", "66666666666666666666666666666666"},
+        {"privateKeyFile", f_priv_a},
+        {"peerPublicKey", b64_encode(pub_b)},
+    };
+
+    LinkSpec spec_b;
+    spec_b.name = "both-static-b";
+    spec_b.protocol = "nitrogen";
+    spec_b.mode = LinkMode::Both;
+    spec_b.listen = "127.0.0.1";
+    spec_b.listen_port = port_b;
+    spec_b.address = "127.0.0.1";
+    spec_b.port = port_a;
+    spec_b.streams = 2;
+    spec_b.streams_explicit = true;
+    spec_b.settings = {
+        {"linkId", "66666666666666666666666666666666"},
+        {"privateKeyFile", f_priv_b},
+        {"peerPublicKey", b64_encode(pub_a)},
+    };
+
+    std::string err_a, err_b;
+    assert(mod.validate_link(spec_a, nullptr, err_a));
+    assert(mod.validate_link(spec_b, nullptr, err_b));
+
+    // Launch both sides simultaneously to force OPEN collision.
+    std::atomic<bool> go{false};
+    std::unique_ptr<PeerLink> link_a;
+    std::unique_ptr<PeerLink> link_b;
+    std::thread ta([&]() {
+        while (!go.load(std::memory_order_acquire)) {}
+        link_a = mod.make_link(spec_a, stats_a, err_a);
+    });
+    std::thread tb([&]() {
+        while (!go.load(std::memory_order_acquire)) {}
+        link_b = mod.make_link(spec_b, stats_b, err_b);
+    });
+    go.store(true, std::memory_order_release);
+    ta.join();
+    tb.join();
+    assert(link_a != nullptr && link_b != nullptr);
+
+    verify_bidirectional_bgp_and_ip(*link_a, *link_b);
+
+    // Roles must be strictly complementary (one Dialer, one Listener) and stable.
+    const auto ma = link_a->metrics();
+    const auto mb = link_b->metrics();
+    assert((ma.active_role == LinkActiveRole::Dialer && mb.active_role == LinkActiveRole::Listener) ||
+           (ma.active_role == LinkActiveRole::Listener && mb.active_role == LinkActiveRole::Dialer));
+    assert(ma.active_data_slots == 2 && mb.active_data_slots == 2);
+
+    link_a->stop();
+    link_b->stop();
+
+    // Deterministic simultaneous collision: synchronize both outbound connects at a
+    // barrier so both sides enter `dial_opening_` together; higher static public key
+    // (`a`) must deterministically win the Dialer role without double-teardown.
+    {
+        const uint16_t p_a = pick_free_tcp_port();
+        uint16_t p_b = pick_free_tcp_port();
+        while (p_b == p_a) p_b = pick_free_tcp_port();
+
+        Outbound ob;
+        ob.set_dns(std::make_shared<DnsResolver>(DnsConfig{}));
+        std::atomic<int> ready_dials{0};
+        std::atomic<bool> release_dials{false};
+        auto barrier_dial = [&](uint16_t target_port, std::string& derr) -> DialedLinkStream {
+            auto d = ob.dial_direct_tcp_stream("127.0.0.1", target_port, false, derr);
+            if (d.stream && !release_dials.load(std::memory_order_acquire)) {
+                if (ready_dials.fetch_add(1, std::memory_order_acq_rel) + 1 >= 2) {
+                    release_dials.store(true, std::memory_order_release);
+                } else {
+                    const auto until =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    while (!release_dials.load(std::memory_order_acquire) &&
+                           std::chrono::steady_clock::now() < until) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            }
+            return d;
+        };
+
+        LinkSpec sa = spec_a;
+        sa.listen_port = p_a;
+        sa.port = p_b;
+        sa.dial = [&](const std::string&, std::string& derr) { return barrier_dial(p_b, derr); };
+        LinkSpec sb = spec_b;
+        sb.listen_port = p_b;
+        sb.port = p_a;
+        sb.dial = [&](const std::string&, std::string& derr) { return barrier_dial(p_a, derr); };
+
+        Stats s1, s2;
+        std::string e1, e2;
+        auto la = mod.make_link(sa, s1, e1);
+        auto lb = mod.make_link(sb, s2, e2);
+        assert(la != nullptr && lb != nullptr);
+
+        verify_bidirectional_bgp_and_ip(*la, *lb);
+        assert(ready_dials.load(std::memory_order_acquire) >= 2);
+        assert(la->metrics().active_role == LinkActiveRole::Dialer);
+        assert(lb->metrics().active_role == LinkActiveRole::Listener);
+        assert(la->bgp_channel().session_epoch() == 1);
+        assert(lb->bgp_channel().session_epoch() == 1);
+
+        la->stop();
+        lb->stop();
+    }
+
+    ::unlink(f_priv_a.c_str());
+    ::unlink(f_priv_b.c_str());
+}
+
+void test_both_mode_psk_collision_and_reverse_recovery() {
+    std::array<uint8_t, 32> psk{};
+    assert(RAND_bytes(psk.data(), psk.size()) == 1);
+    const std::string f_psk =
+        write_secret_file("/tmp/n2_both_psk_" + std::to_string(::getpid()) + ".key",
+                          b64_encode(psk) + "\n");
+
+    const auto& mod = modules::nitrogen();
+
+    // 1. Multiple simultaneous PSK-only `Both` launches must always converge cleanly.
+    for (int round = 0; round < 6; ++round) {
+        const uint16_t port_a = pick_free_tcp_port();
+        uint16_t port_b = pick_free_tcp_port();
+        while (port_b == port_a) port_b = pick_free_tcp_port();
+
+        Stats stats_a, stats_b;
+        LinkSpec spec_a;
+        spec_a.name = "both-psk-a";
+        spec_a.protocol = "nitrogen";
+        spec_a.mode = LinkMode::Both;
+        spec_a.listen = "127.0.0.1";
+        spec_a.listen_port = port_a;
+        spec_a.address = "127.0.0.1";
+        spec_a.port = port_b;
+        spec_a.streams = 2;
+        spec_a.streams_explicit = true;
+        spec_a.settings = {
+            {"linkId", "77777777777777777777777777777777"},
+            {"pskFile", f_psk},
+        };
+
+        LinkSpec spec_b = spec_a;
+        spec_b.name = "both-psk-b";
+        spec_b.listen_port = port_b;
+        spec_b.port = port_a;
+
+        std::atomic<bool> go{false};
+        std::unique_ptr<PeerLink> link_a, link_b;
+        std::string err_a, err_b;
+        std::thread ta([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            link_a = mod.make_link(spec_a, stats_a, err_a);
+        });
+        std::thread tb([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            link_b = mod.make_link(spec_b, stats_b, err_b);
+        });
+        go.store(true, std::memory_order_release);
+        ta.join();
+        tb.join();
+        assert(link_a != nullptr && link_b != nullptr);
+
+        verify_bidirectional_bgp_and_ip(*link_a, *link_b);
+        const auto ma = link_a->metrics();
+        const auto mb = link_b->metrics();
+        assert((ma.active_role == LinkActiveRole::Dialer && mb.active_role == LinkActiveRole::Listener) ||
+               (ma.active_role == LinkActiveRole::Listener && mb.active_role == LinkActiveRole::Dialer));
+
+        link_a->stop();
+        link_b->stop();
+    }
+
+    // 2. Asymmetric reachability: A cannot dial B (dead target port), so B establishes
+    //    the link in the reverse direction; after `reset_session()`, the link self-heals.
+    {
+        const uint16_t port_a = pick_free_tcp_port();
+        uint16_t port_b = pick_free_tcp_port();
+        while (port_b == port_a) port_b = pick_free_tcp_port();
+        uint16_t dead_port = pick_free_tcp_port();
+        while (dead_port == port_a || dead_port == port_b) dead_port = pick_free_tcp_port();
+
+        Stats stats_a, stats_b;
+        LinkSpec spec_a;
+        spec_a.name = "both-asym-a";
+        spec_a.protocol = "nitrogen";
+        spec_a.mode = LinkMode::Both;
+        spec_a.listen = "127.0.0.1";
+        spec_a.listen_port = port_a;
+        spec_a.address = "127.0.0.1";
+        spec_a.port = dead_port;  // unreachable outbound
+        spec_a.streams = 1;
+        spec_a.streams_explicit = true;
+        spec_a.settings = {
+            {"linkId", "88888888888888888888888888888888"},
+            {"pskFile", f_psk},
+        };
+
+        LinkSpec spec_b = spec_a;
+        spec_b.name = "both-asym-b";
+        spec_b.listen_port = port_b;
+        spec_b.port = port_a;  // reaches A
+
+        std::string err;
+        auto link_a = mod.make_link(spec_a, stats_a, err);
+        assert(link_a != nullptr);
+        auto link_b = mod.make_link(spec_b, stats_b, err);
+        assert(link_b != nullptr);
+
+        verify_bidirectional_bgp_and_ip(*link_a, *link_b);
+        assert(link_a->metrics().active_role == LinkActiveRole::Listener);
+        assert(link_b->metrics().active_role == LinkActiveRole::Dialer);
+
+        const uint64_t ep_a = link_a->bgp_channel().session_epoch();
+        const uint64_t ep_b = link_b->bgp_channel().session_epoch();
+        link_a->bgp_channel().reset_session();
+        assert(wait_until([&] {
+            return link_a->bgp_channel().session_epoch() > ep_a &&
+                   link_b->bgp_channel().session_epoch() > ep_b &&
+                   link_a->metrics().state == LinkHealthState::Ready &&
+                   link_b->metrics().state == LinkHealthState::Ready;
+        }, 5000));
+        verify_bidirectional_bgp_and_ip(*link_a, *link_b);
+
+        link_a->stop();
+        link_b->stop();
+    }
+
+    ::unlink(f_psk.c_str());
+}
+
+void test_both_mode_interop_allow_from_and_rekey() {
+    std::array<uint8_t, 32> psk{};
+    assert(RAND_bytes(psk.data(), psk.size()) == 1);
+    const std::string f_psk =
+        write_secret_file("/tmp/n2_both_interop_" + std::to_string(::getpid()) + ".key",
+                          b64_encode(psk) + "\n");
+
+    const auto& mod = modules::nitrogen();
+
+    // 1. `Both` (with restrictive inbound `allowFrom`) interoperating with pure `Listen`:
+    //    inbound ACL applies only to the listening side; outbound dial still succeeds.
+    {
+        const uint16_t port_both = pick_free_tcp_port();
+        uint16_t port_listen = pick_free_tcp_port();
+        while (port_listen == port_both) port_listen = pick_free_tcp_port();
+
+        Stats stats_a, stats_b;
+        LinkSpec spec_listen;
+        spec_listen.name = "pure-listen";
+        spec_listen.protocol = "nitrogen";
+        spec_listen.mode = LinkMode::Listen;
+        spec_listen.listen = "127.0.0.1";
+        spec_listen.port = port_listen;
+        spec_listen.streams = 1;
+        spec_listen.streams_explicit = true;
+        spec_listen.settings = {
+            {"linkId", "99999999999999999999999999999999"},
+            {"pskFile", f_psk},
+            {"rekeySeconds", 2},
+        };
+
+        LinkSpec spec_both = spec_listen;
+        spec_both.name = "both-with-acl";
+        spec_both.mode = LinkMode::Both;
+        spec_both.listen = "127.0.0.1";
+        spec_both.listen_port = port_both;
+        spec_both.address = "127.0.0.1";
+        spec_both.port = port_listen;
+        spec_both.allow_from = {"192.0.2.0/24"};
+
+        std::string err;
+        auto listener = mod.make_link(spec_listen, stats_b, err);
+        assert(listener != nullptr);
+        auto both = mod.make_link(spec_both, stats_a, err);
+        assert(both != nullptr);
+
+        verify_bidirectional_bgp_and_ip(*both, *listener);
+        assert(both->metrics().active_role == LinkActiveRole::Dialer);
+        assert(listener->metrics().active_role == LinkActiveRole::Listener);
+
+        // Wait for at least one soft rekey (`rekeySeconds: 2`) to complete hitlessly.
+        const uint64_t ep_both = both->bgp_channel().session_epoch();
+        const uint64_t ep_listen = listener->bgp_channel().session_epoch();
+        assert(wait_until([&] {
+            return both->metrics().slot_rebinds >= 1 && listener->metrics().slot_rebinds >= 1;
+        }, 5000));
+        assert(both->bgp_channel().session_epoch() == ep_both);
+        assert(listener->bgp_channel().session_epoch() == ep_listen);
+        verify_bidirectional_bgp_and_ip(*both, *listener);
+
+        both->stop();
+        listener->stop();
+    }
+
+    // 2. Pure `Dial` rejected by `Both` when `allowFrom` excludes `127.0.0.1`.
+    {
+        const uint16_t port_both = pick_free_tcp_port();
+        uint16_t dead_port = pick_free_tcp_port();
+        while (dead_port == port_both) dead_port = pick_free_tcp_port();
+
+        Stats stats_a, stats_b;
+        LinkSpec spec_both;
+        spec_both.name = "both-acl-reject";
+        spec_both.protocol = "nitrogen";
+        spec_both.mode = LinkMode::Both;
+        spec_both.listen = "127.0.0.1";
+        spec_both.listen_port = port_both;
+        spec_both.address = "127.0.0.1";
+        spec_both.port = dead_port;
+        spec_both.streams = 0;
+        spec_both.streams_explicit = true;
+        spec_both.allow_from = {"192.0.2.0/24"};
+        spec_both.settings = {
+            {"linkId", "abababababababababababababababab"},
+            {"pskFile", f_psk},
+        };
+
+        LinkSpec spec_dial;
+        spec_dial.name = "dial-blocked";
+        spec_dial.protocol = "nitrogen";
+        spec_dial.mode = LinkMode::Dial;
+        spec_dial.address = "127.0.0.1";
+        spec_dial.port = port_both;
+        spec_dial.streams = 0;
+        spec_dial.streams_explicit = true;
+        spec_dial.settings = spec_both.settings;
+
+        std::string err;
+        auto both = mod.make_link(spec_both, stats_a, err);
+        assert(both != nullptr);
+        auto dialer = mod.make_link(spec_dial, stats_b, err);
+        assert(dialer != nullptr);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        assert(!both->bgp_channel().session_open());
+        assert(both->metrics().state == LinkHealthState::Down);
+
+        dialer->stop();
+        both->stop();
+    }
+
+    ::unlink(f_psk.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -838,12 +1225,16 @@ int main() {
     test_hybrid_x25519_psk_multistream_peer_link();
     test_upstream_assisted_nat1_p2p_lateral_bgp_peering();
     test_p2p_listener_allow_from_enforcement();
+    test_both_mode_static_key_collision_resolution();
+    test_both_mode_psk_collision_and_reverse_recovery();
+    test_both_mode_interop_allow_from_and_rekey();
     assert(wait_until([&]() { return count_open_ip_sockets() == baseline_ip_socks; }, 2000));
 
     // Re-run P2P + ACL link lifecycle after one-time OS/libc lazy initialization and
     // verify zero total descriptor growth (sockets, pipes, files, or pollers).
     const size_t steady_fds = count_open_fds();
     test_p2p_listener_allow_from_enforcement();
+    test_both_mode_static_key_collision_resolution();
     assert(wait_until([&]() {
         return count_open_ip_sockets() == baseline_ip_socks &&
                count_open_fds() == steady_fds;

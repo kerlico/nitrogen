@@ -160,6 +160,8 @@ stateDiagram-v2
 
 The first loss of `slot = 0` starts the `fastFailoverMs` deadline. Retries do not extend it. A multi-stream session needs at least one surviving data slot to recover.
 
+In `"both"` mode, the link runs both the acceptor and the dialer. If both peers initiate `OPEN` concurrently before a session exists, the peer with the lexicographically higher X25519 static public key—or the higher authenticated 16-byte `M1` `nonce_i` when using PSK-only authentication—wins the dialer role, while the losing peer aborts its outbound attempt and accepts the inbound `OPEN`. The winning dialer owns data-slot attachment and soft rekey replacement for the life of that session; if the session tears down, both peers resume dialing.
+
 ## 6. Data plane
 
 Each bound `SlotStream` runs one reader and owns one writer. Both use a `1 MiB` `CompactThread` stack and separate cipher state. Direct TCP sockets apply `tune_tcp_socket` (`TCP_NODELAY`, `SO_NOSIGPIPE`, kernel BBR where available) and cap `TCP_NOTSENT_LOWAT` at `64 KiB` when `streams == 0`. Direct stream I/O waits on `poll` when necessary.
@@ -187,11 +189,12 @@ The SDK passes `links.<name>` to `nitrogen`. Set `protocol` to `"nitrogen"`. `se
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | string | required | `"dial"` or `"listen"` |
-| `address` / `listen` | string | required unless `p2p` enabled | Dial target host/IP or literal listener IP |
-| `port` | number | required unless `p2p` enabled | `1..65535` (`0` or omitted allowed when `p2p` is enabled) |
-| `allowFrom` | array of strings | — | Optional source IPv4, IPv6, or IPv4-mapped IPv6 (`::ffff:a.b.c.d`) literal/CIDR whitelist (`"listen"` mode only, enforced on both direct TCP and `p2p` listeners before spawning handshake workers) |
-| `via` | string | — | `"landing"` or `"landing:<name>"` for `"dial"` only, incompatible with `p2p` |
+| `mode` | string | inferred unless `p2p` enabled | `"both"`, `"dial"`, or `"listen"`. When omitted on a non-P2P link, inferred as `"both"` when both `listen` and `address` are set, `"dial"` when only `address` is set, or `"listen"` when only `listen` is set. P2P requires explicit `"dial"` or `"listen"`. |
+| `address` / `listen` | string | required per mode unless `p2p` enabled | Dial target host/IP (`"dial"` and `"both"`) and literal listener IP (`"listen"` and `"both"`) |
+| `port` | number | required unless `p2p` enabled | `1..65535` (`0` or omitted allowed when `p2p` is enabled). Remote target port in `"dial"` and `"both"`, or local bind port in `"listen"`. |
+| `listenPort` | number | `port` | Optional `1..65535` local listener bind port for `"both"` (defaults to `port`) or `"listen"` (must match `port` if both are set). Rejected in `"dial"`. |
+| `allowFrom` | array of strings | — | Optional source IPv4, IPv6, or IPv4-mapped IPv6 (`::ffff:a.b.c.d`) literal/CIDR whitelist (`"listen"` and `"both"` modes only, enforced on inbound direct TCP and `p2p` listeners before spawning handshake workers) |
+| `via` | string | — | `"landing"` or `"landing:<name>"` for outbound dials in `"dial"` and `"both"`, incompatible with `p2p` |
 | `p2p` | object | — | Optional upstream-assisted dual-stack IPv6 / NAT1 / DDNS P2P hole-punching config |
 | `streams` | number | `4` | `0` multiplexes one TCP stream (`keepaliveSec = 60, holdTimeSec = 180`); `1..16` opens `slot = 0` + `streams` data slots (`keepaliveSec = 30, holdTimeSec = 90`) |
 | `mtu` | number | `1360` | Inner IP MTU in `1280..9000`; negotiated to `min(dialer, listener)` |
@@ -248,7 +251,7 @@ Every TCP stream performs a fresh ephemeral X25519 exchange (`ee`) mixed into `H
 | `nitrogen_carrier_and_session` | Clock rollback, `UINT64_MAX` and `600 s` retention across three `CarrierReplayCache` buckets. The same drain window applies below and above the `160 B` boundary. |
 | `nitrogen_carrier_and_session` | No duplicate bytes after partial writes with `Again`, persistent `rx_failed_`, dual-stack `allowFrom` checks for `::ffff:` and `::/0`, and immediate rejection during or after connection establishment |
 | `nitrogen_carrier_and_session` | Saturation of the `256 KiB` BGP receive ring during seamless `slot = 0` reattachment, `0600` file permissions, secret redaction and file descriptor counts |
-| `nitrogen_link_e2e` | End-to-end single-stream `pskFile` link (`streams: 0`), multi-stream hybrid `X25519 + pskFile` link (`streams: 2`), 3-server upstream-assisted NAT1/IPv6 P2P hole-punched lateral BGP peering (`p2pAssist` + `links.<name>.p2p`), and P2P listener `allowFrom` enforcement |
+| `nitrogen_link_e2e` | End-to-end single-stream `pskFile` link (`streams: 0`), multi-stream hybrid `X25519 + pskFile` link (`streams: 2`), 3-server upstream-assisted NAT1/IPv6 P2P hole-punched lateral BGP peering (`p2pAssist` + `links.<name>.p2p`), P2P listener `allowFrom` enforcement, and symmetric `"both"` collision resolution, reverse recovery, inbound `allowFrom`, and hitless soft rekey |
 | `nitrogen_reliability` | `GF(2^8)` split-nibble SIMD vs polynomial reference, variable-length 4-erasure Cauchy RS matrix recovery, dual-slot `450 ms` TCP freeze fault injection with `0%` loss and `< 5 ms` recovery, bounded `5 ms` gap expiry and `jitterBufferMs` deadline refresh, `seen_bitmap_` non-64-aligned `+65,500..65,535` wrap and `UINT64_MAX` / huge-`seq` DoS rejection, adaptive `1+1` PRP + Cauchy FEC, and multi-landing `stripeLandings` + hitless `slot = 0` failover |
 
 ## 10. Performance

@@ -302,11 +302,12 @@ namespace {
 
 bool validate_endpoint(const LinkSpec& spec, const std::string& prefix,
                        std::string& error) {
-    if (!spec.p2p_enabled && spec.port == 0) {
-        error = prefix + "port must be in 1..65535";
-        return false;
-    }
+    const uint16_t eff_listen_port = (spec.listen_port != 0) ? spec.listen_port : spec.port;
     if (spec.mode == LinkMode::Dial) {
+        if (!spec.p2p_enabled && spec.port == 0) {
+            error = prefix + "port must be in 1..65535";
+            return false;
+        }
         if (!spec.p2p_enabled && spec.address.empty()) {
             error = prefix + "dialer requires address";
             return false;
@@ -323,7 +324,11 @@ bool validate_endpoint(const LinkSpec& spec, const std::string& prefix,
                 return false;
             }
         }
-    } else {
+    } else if (spec.mode == LinkMode::Listen) {
+        if (!spec.p2p_enabled && eff_listen_port == 0) {
+            error = prefix + "port must be in 1..65535";
+            return false;
+        }
         if (spec.via.has_value()) {
             error = prefix + "listener rejects via";
             return false;
@@ -332,6 +337,31 @@ bool validate_endpoint(const LinkSpec& spec, const std::string& prefix,
             dns_wire::ip_literal_family(spec.listen) == 0) {
             error = prefix + "listener requires a literal IPv4 or IPv6 listen address";
             return false;
+        }
+    } else {
+        if (spec.p2p_enabled) {
+            error = prefix + "p2p link requires mode 'dial' or 'listen'";
+            return false;
+        }
+        if (spec.port == 0 || eff_listen_port == 0) {
+            error = prefix + "port and listenPort must be in 1..65535";
+            return false;
+        }
+        if (spec.address.empty()) {
+            error = prefix + "both mode requires address";
+            return false;
+        }
+        if (dns_wire::ip_literal_family(spec.listen) == 0) {
+            error = prefix + "both mode requires a literal IPv4 or IPv6 listen address";
+            return false;
+        }
+        if (spec.via.has_value()) {
+            const std::string& v = *spec.via;
+            const bool ok_via = (v == "landing") || (v.rfind("landing:", 0) == 0 && v.size() > 8);
+            if (!ok_via) {
+                error = prefix + "via must be 'landing' or 'landing:<name>'";
+                return false;
+            }
         }
     }
     return true;
@@ -377,8 +407,8 @@ bool link_allow_from(const LinkSpec& spec, const std::string& prefix,
         error = prefix + "cannot specify both top-level allowFrom and settings.allowFrom";
         return false;
     }
-    if ((has_top_allow || has_set_allow) && spec.mode != LinkMode::Listen) {
-        error = prefix + "allowFrom is only valid on listen links";
+    if ((has_top_allow || has_set_allow) && spec.mode == LinkMode::Dial) {
+        error = prefix + "allowFrom is only valid on listen or both links";
         return false;
     }
     if (has_top_allow) {
