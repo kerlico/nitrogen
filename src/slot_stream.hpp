@@ -72,6 +72,7 @@ struct SlotStream {
     std::atomic<int64_t> active_write_since_ns{0};
     std::atomic<size_t> atomic_queued_bytes{0};
     std::atomic<uint64_t> payload_tx_records{0};
+    std::atomic<uint64_t> wire_tx_bytes{0};
     std::atomic<int64_t> last_payload_enqueue_ns{0};
 
     bool is_congested(int64_t now) const noexcept {
@@ -143,8 +144,7 @@ struct SlotStream {
 
     bool enqueue_data_record(uint8_t kind, std::span<const uint8_t> body) {
         std::lock_guard<std::mutex> lock(tx_mu);
-        if (closed.load(std::memory_order_relaxed) ||
-            draining.load(std::memory_order_relaxed)) {
+        if (closed.load(std::memory_order_relaxed)) {
             return false;
         }
         if (ip_queue.size() >= kMaxSlotIpQueuePackets ||

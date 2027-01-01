@@ -158,14 +158,20 @@ public:
             }
         }
 
-        if (rel_receiver_) rel_receiver_->start();
-        if (rel_sender_ && cfg_.reliability.enabled) rel_sender_->start();
+        try {
+            if (rel_receiver_) rel_receiver_->start();
+            if (rel_sender_ && cfg_.reliability.enabled) rel_sender_->start();
 
-        maint_thread_ = CompactThread([this]() { maintenance_loop(); });
-        if (spec_.mode == LinkMode::Listen) {
-            acceptor_thread_ = CompactThread([this]() { acceptor_loop(); });
-        } else {
-            dialer_thread_ = CompactThread([this]() { dialer_loop(); });
+            maint_thread_ = CompactThread([this]() { maintenance_loop(); });
+            if (spec_.mode == LinkMode::Listen) {
+                acceptor_thread_ = CompactThread([this]() { acceptor_loop(); });
+            } else {
+                dialer_thread_ = CompactThread([this]() { dialer_loop(); });
+            }
+        } catch (const std::exception&) {
+            stop();
+            error = "link " + spec_.name + ": failed to start worker thread";
+            return false;
         }
         return true;
     }
@@ -194,11 +200,35 @@ public:
         auto target = select_target_slot(sig, /*stripe_ordinal=*/0,
                                          /*prefer_diverse_carrier=*/false);
         if (!target) return false;
-        if (!target->enqueue_ip(ip_packet)) {
-            tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
-            return false;
+        if (target->enqueue_ip(ip_packet)) {
+            return true;
         }
-        return true;
+        std::shared_ptr<SlotStream> fallback;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (has_session_) {
+                if (negotiated_count_ == 0) {
+                    if (slots_[0] && slots_[0] != target &&
+                        !slots_[0]->closed.load(std::memory_order_relaxed)) {
+                        fallback = slots_[0];
+                    }
+                } else {
+                    for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                        if (slots_[s] && slots_[s] != target &&
+                            !slots_[s]->closed.load(std::memory_order_relaxed) &&
+                            !slots_[s]->draining.load(std::memory_order_relaxed)) {
+                            fallback = slots_[s];
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (fallback && fallback->enqueue_ip(ip_packet)) {
+            return true;
+        }
+        tx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
 
     uint16_t effective_mtu() const override {
@@ -263,10 +293,7 @@ public:
             io->abort();
         }
 
-        {
-            std::lock_guard<std::mutex> dlock(dialer_wait_mu_);
-        }
-        dialer_cv_.notify_all();
+        wake_dialer();
         {
             std::lock_guard<std::mutex> mlock(maint_wait_mu_);
         }
@@ -379,7 +406,7 @@ public:
         for (auto& s : to_close) {
             s->request_close();
         }
-        dialer_cv_.notify_all();
+        wake_dialer();
         if (state_snap.has_value()) {
             fire_state_callback(*state_snap);
         }
@@ -424,6 +451,13 @@ private:
             fn = bgp_event_callback_;
         }
         if (fn) fn();
+    }
+
+    void wake_dialer() noexcept {
+        {
+            std::lock_guard<std::mutex> dlock(dialer_wait_mu_);
+        }
+        dialer_cv_.notify_all();
     }
 
     // Worker lifecycle
@@ -782,17 +816,24 @@ private:
         if (target->enqueue_data_record(record_kind, body)) {
             return true;
         }
-        // Selected slot's queue filled up: try any other uncongested/usable slot before dropping!
+        // Selected slot's queue filled up or closed concurrently: try another live slot before dropping.
         std::shared_ptr<SlotStream> fallback;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (has_session_ && negotiated_count_ >= 2) {
-                for (uint8_t s = 1; s <= negotiated_count_; ++s) {
-                    if (slots_[s] && slots_[s] != target &&
-                        !slots_[s]->closed.load(std::memory_order_relaxed) &&
-                        !slots_[s]->draining.load(std::memory_order_relaxed)) {
-                        fallback = slots_[s];
-                        break;
+            if (has_session_) {
+                if (negotiated_count_ == 0) {
+                    if (slots_[0] && slots_[0] != target &&
+                        !slots_[0]->closed.load(std::memory_order_relaxed)) {
+                        fallback = slots_[0];
+                    }
+                } else if (negotiated_count_ >= 2) {
+                    for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+                        if (slots_[s] && slots_[s] != target &&
+                            !slots_[s]->closed.load(std::memory_order_relaxed) &&
+                            !slots_[s]->draining.load(std::memory_order_relaxed)) {
+                            fallback = slots_[s];
+                            break;
+                        }
                     }
                 }
             }
@@ -1030,6 +1071,34 @@ private:
         update_health_state_locked(changed_snap);
     }
 
+    // Multi-stream recovery requires at least one surviving data slot. An
+    // unconfirmed multi-stream opening or a session with zero live data slots
+    // tears down immediately when control slot 0 is lost.
+    void enter_slot0_recovery_or_teardown_locked(
+        std::vector<std::shared_ptr<SlotStream>>& to_close,
+        std::optional<LinkMetrics>& state_snap,
+        bool& bgp_closed_event) noexcept {
+        if (!has_session_ || slots_[0]) return;
+        uint16_t live_data = 0;
+        for (uint8_t s = 1; s <= negotiated_count_; ++s) {
+            if (slots_[s] && !slots_[s]->closed.load(std::memory_order_relaxed)) {
+                ++live_data;
+            }
+        }
+        const bool unconfirmed_opening = (negotiated_count_ > 0 && !ever_had_data_slot_);
+        const bool multi_no_data = (negotiated_count_ > 0 && live_data == 0);
+        if (unconfirmed_opening || multi_no_data || cfg_.fast_failover_ms == 0) {
+            tear_down_session_locked(to_close, state_snap);
+            bgp_closed_event = true;
+        } else {
+            if (recovering_deadline_ns_ == 0) {
+                recovering_deadline_ns_ =
+                    now_ns() + int64_t(cfg_.fast_failover_ms) * kMsToNs;
+            }
+            update_health_state_locked(state_snap);
+        }
+    }
+
     std::shared_ptr<SlotStream> make_bound_slot_stream(
         uint8_t slot,
         uint64_t generation,
@@ -1168,6 +1237,24 @@ private:
             }
         };
 
+        auto credit_tx_wire_bytes = [&](size_t bytes) noexcept {
+            if (bytes == 0) return;
+            st->wire_tx_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            uplink_bytes_counter_->fetch_add(bytes, std::memory_order_relaxed);
+        };
+
+        auto check_tx_frame_budget = [&]() -> bool {
+            if (!st->carrier || st->carrier->has_pending_tx()) return true;
+            if (st->carrier->hard_frame_limit_reached()) {
+                st->request_close();
+                return false;
+            }
+            if (st->carrier->soft_frame_limit_reached()) {
+                trigger_soft_rekey(st);
+            }
+            return true;
+        };
+
         for (;;) {
             if (stopped_.load(std::memory_order_acquire) ||
                 st->closed.load(std::memory_order_acquire)) {
@@ -1181,9 +1268,7 @@ private:
                     ScopedWriteTracker wt(st->active_write_since_ns);
                     ws = st->carrier->flush_pending_tx(*st->io, err, &flushed_bytes);
                 }
-                if (flushed_bytes > 0) {
-                    uplink_bytes_counter_->fetch_add(flushed_bytes, std::memory_order_relaxed);
-                }
+                credit_tx_wire_bytes(flushed_bytes);
                 if (ws == CarrierWriteStatus::Error) {
                     st->request_close();
                     break;
@@ -1203,6 +1288,7 @@ private:
                     stamp_ping_sent(pending_ping_tok);
                     pending_ping_tok = 0;
                 }
+                if (!check_tx_frame_budget()) break;
             }
 
             std::optional<QueuedControlFrame> ctrl;
@@ -1237,7 +1323,8 @@ private:
                 if (ctrl->kind == kRecordBgpAck) {
                     st->payload_tx_records.fetch_add(1, std::memory_order_relaxed);
                 }
-                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+                credit_tx_wire_bytes(wire_bytes);
+                if (!check_tx_frame_budget()) break;
                 continue;
             }
 
@@ -1263,7 +1350,8 @@ private:
                     break;
                 }
                 st->payload_tx_records.fetch_add(1, std::memory_order_relaxed);
-                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+                credit_tx_wire_bytes(wire_bytes);
+                if (!check_tx_frame_budget()) break;
                 continue;
             }
 
@@ -1291,20 +1379,11 @@ private:
                     }
                 }
                 st->payload_tx_records.fetch_add(data_batch.size(), std::memory_order_relaxed);
-                uplink_bytes_counter_->fetch_add(wire_bytes, std::memory_order_relaxed);
+                credit_tx_wire_bytes(wire_bytes);
                 if (logical_ip_pkts > 0) {
                     tx_packets_.fetch_add(logical_ip_pkts, std::memory_order_relaxed);
                 }
-
-                if (st->carrier) {
-                    if (st->carrier->hard_frame_limit_reached()) {
-                        st->request_close();
-                        break;
-                    }
-                    if (st->carrier->soft_frame_limit_reached()) {
-                        trigger_soft_rekey(st);
-                    }
-                }
+                if (!check_tx_frame_budget()) break;
             }
         }
     }
@@ -1357,7 +1436,7 @@ private:
             (void)st->enqueue_control(kRecordReplace, {});
         }
         if (wake_dialer) {
-            dialer_cv_.notify_all();
+            this->wake_dialer();
         }
     }
 
@@ -1407,7 +1486,7 @@ private:
                             wake = true;
                         }
                     }
-                    if (wake) dialer_cv_.notify_all();
+                    if (wake) wake_dialer();
                 }
                 return true;
             }
@@ -1541,28 +1620,8 @@ private:
             if (!has_session_) return;
 
             if (st->slot == 0) {
-                // Multi-stream recovery requires a live data slot. An unconfirmed
-                // opening has no data path to preserve during the grace period.
-                uint16_t live_data = 0;
-                for (uint8_t s = 1; s <= negotiated_count_; ++s) {
-                    if (slots_[s] && !slots_[s]->closed.load(std::memory_order_relaxed)) {
-                        ++live_data;
-                    }
-                }
-                const bool unconfirmed_opening = (negotiated_count_ > 0 && !ever_had_data_slot_);
-                const bool multi_no_data = (negotiated_count_ > 0 && live_data == 0);
-
-                if (unconfirmed_opening || multi_no_data || cfg_.fast_failover_ms == 0) {
-                    tear_down_session_locked(extra_to_close, state_snap);
-                    bgp_closed_event = true;
-                } else {
-                    // Enter `Recovering`: deadline starts on the first failure and retries never extend it.
-                    if (recovering_deadline_ns_ == 0) {
-                        recovering_deadline_ns_ =
-                            now_ns() + int64_t(cfg_.fast_failover_ms) * kMsToNs;
-                    }
-                    update_health_state_locked(state_snap);
-                }
+                enter_slot0_recovery_or_teardown_locked(extra_to_close, state_snap,
+                                                        bgp_closed_event);
                 wake_dialer = true;
             } else {
                 // Dedicated data slot `1..count` closed.
@@ -1589,7 +1648,7 @@ private:
             s->request_close();
         }
         if (wake_dialer) {
-            dialer_cv_.notify_all();
+            this->wake_dialer();
         }
         if (state_snap.has_value()) {
             fire_state_callback(*state_snap);
@@ -1692,7 +1751,7 @@ private:
 
         // Serialize admission/cutover across concurrent candidates.
         {
-            std::lock_guard<std::mutex> adm_lock(admission_mu_);
+            std::unique_lock<std::mutex> adm_lock(admission_mu_);
             if (stopped_.load(std::memory_order_acquire)) {
                 io->abort();
                 return;
@@ -1818,6 +1877,7 @@ private:
                 uint64_t cur_rel_epoch = 0;
                 bool single_lowat = false;
                 bool impossible_offset = false;
+                std::shared_ptr<SlotStream> fenced_slot0;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
@@ -1838,12 +1898,13 @@ private:
 
                     if (slot == 0) {
                         // Fence old slot 0 before validating and snapshotting offsets.
-                        if (slots_[0]) {
-                            to_retire.push_back(std::move(slots_[0]));
-                        }
+                        fenced_slot0 = std::move(slots_[0]);
                         if (peer_rx_next < tx_base_ || peer_rx_next < tx_acked_ ||
                             peer_rx_next > tx_next_) {
                             impossible_offset = true;
+                            if (fenced_slot0) {
+                                rescue_or_drop_leftover_locked(fenced_slot0);
+                            }
                             tear_down_session_locked(to_retire, state_snap);
                             fire_bgp = true;
                         } else {
@@ -1857,6 +1918,9 @@ private:
                     }
                 }
 
+                if (fenced_slot0) {
+                    fenced_slot0->request_close();
+                }
                 for (auto& old_s : to_retire) {
                     old_s->request_close();
                 }
@@ -1864,6 +1928,7 @@ private:
 
                 if (impossible_offset) {
                     io->abort();
+                    adm_lock.unlock();
                     if (state_snap.has_value()) fire_state_callback(*state_snap);
                     if (fire_bgp) fire_bgp_event();
                     return;
@@ -1879,19 +1944,15 @@ private:
                     // If we fenced slot 0 and ATTACH_OK write failed, start recovery grace.
                     if (slot == 0) {
                         std::lock_guard<std::mutex> lock(mu_);
+                        if (fenced_slot0) {
+                            rescue_or_drop_leftover_locked(fenced_slot0);
+                        }
                         if (has_session_ && !slots_[0]) {
-                            if (cfg_.fast_failover_ms == 0) {
-                                tear_down_session_locked(to_retire, state_snap);
-                                fire_bgp = true;
-                            } else {
-                                if (recovering_deadline_ns_ == 0) {
-                                    recovering_deadline_ns_ =
-                                        now_ns() + int64_t(cfg_.fast_failover_ms) * kMsToNs;
-                                }
-                                update_health_state_locked(state_snap);
-                            }
+                            enter_slot0_recovery_or_teardown_locked(to_retire, state_snap,
+                                                                    fire_bgp);
                         }
                     }
+                    adm_lock.unlock();
                     for (auto& old_s : to_retire) old_s->request_close();
                     if (state_snap.has_value()) fire_state_callback(*state_snap);
                     if (fire_bgp) fire_bgp_event();
@@ -1905,6 +1966,9 @@ private:
                     std::lock_guard<std::mutex> lock(mu_);
                     if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
                         CRYPTO_memcmp(req_sid, active_sid_.data(), 16) != 0) {
+                        if (fenced_slot0) {
+                            rescue_or_drop_leftover_locked(fenced_slot0);
+                        }
                         io->abort();
                         return;
                     }
@@ -1915,6 +1979,9 @@ private:
                     slot_had_bound_[slot] = true;
                     slot_highest_gen_[slot] = gen;
                     slots_[slot] = bound_stream;
+                    if (fenced_slot0) {
+                        rescue_or_drop_leftover_locked(fenced_slot0);
+                    }
                     if (prev_slot) {
                         rescue_or_drop_leftover_locked(prev_slot);
                         to_retire.push_back(std::move(prev_slot));
@@ -2329,7 +2396,7 @@ private:
                                      err)) {
             restore_draining();
             dialed.stream->abort();
-            handle_failed_slot0_cutover_if_needed(slot, sid);
+            handle_failed_slot0_cutover_if_needed(slot, sid, old_slot0);
             return false;
         }
 
@@ -2339,7 +2406,7 @@ private:
             resp_kind != kRecordAttachOk || resp_body.size() != 33) {
             restore_draining();
             dialed.stream->abort();
-            handle_failed_slot0_cutover_if_needed(slot, sid);
+            handle_failed_slot0_cutover_if_needed(slot, sid, old_slot0);
             return false;
         }
 
@@ -2350,7 +2417,7 @@ private:
             r_gen != gen || (slot > 0 && peer_rx_next != 0)) {
             restore_draining();
             dialed.stream->abort();
-            handle_failed_slot0_cutover_if_needed(slot, sid);
+            handle_failed_slot0_cutover_if_needed(slot, sid, old_slot0);
             return false;
         }
 
@@ -2374,6 +2441,9 @@ private:
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_ || stopped_.load(std::memory_order_relaxed) || !has_session_ ||
                 CRYPTO_memcmp(sid.data(), active_sid_.data(), 16) != 0) {
+                if (old_slot0) {
+                    rescue_or_drop_leftover_locked(old_slot0);
+                }
                 dialed.stream->abort();
                 return false;
             }
@@ -2382,6 +2452,9 @@ private:
                 if (peer_rx_next < tx_base_ || peer_rx_next < tx_acked_ ||
                     peer_rx_next > tx_next_) {
                     impossible_offset = true;
+                    if (old_slot0) {
+                        rescue_or_drop_leftover_locked(old_slot0);
+                    }
                     tear_down_session_locked(to_retire, state_snap);
                     fire_bgp = true;
                 } else {
@@ -2408,6 +2481,9 @@ private:
                 slot_highest_gen_[slot] = gen;
                 slot_replace_requested_[slot] = false;
                 slots_[slot] = bound_stream;
+                if (old_slot0) {
+                    rescue_or_drop_leftover_locked(old_slot0);
+                }
                 if (prev_slot) {
                     rescue_or_drop_leftover_locked(prev_slot);
                     to_retire.push_back(std::move(prev_slot));
@@ -2444,26 +2520,22 @@ private:
         return true;
     }
 
-    void handle_failed_slot0_cutover_if_needed(uint8_t slot,
-                                               const std::array<uint8_t, 16>& sid) {
+    void handle_failed_slot0_cutover_if_needed(
+        uint8_t slot,
+        const std::array<uint8_t, 16>& sid,
+        const std::shared_ptr<SlotStream>& fenced_slot0) {
         if (slot != 0) return;
         std::vector<std::shared_ptr<SlotStream>> to_close;
         std::optional<LinkMetrics> state_snap;
         bool bgp_closed = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            if (fenced_slot0) {
+                rescue_or_drop_leftover_locked(fenced_slot0);
+            }
             if (!has_session_ || CRYPTO_memcmp(sid.data(), active_sid_.data(), 16) != 0) return;
             if (!slots_[0]) {
-                if (cfg_.fast_failover_ms == 0) {
-                    tear_down_session_locked(to_close, state_snap);
-                    bgp_closed = true;
-                } else {
-                    if (recovering_deadline_ns_ == 0) {
-                        recovering_deadline_ns_ =
-                            now_ns() + int64_t(cfg_.fast_failover_ms) * kMsToNs;
-                    }
-                    update_health_state_locked(state_snap);
-                }
+                enter_slot0_recovery_or_teardown_locked(to_close, state_snap, bgp_closed);
             }
         }
         for (auto& s : to_close) s->request_close();
@@ -2565,13 +2637,13 @@ private:
                                 }
                             } else {
                                 const uint64_t cur_tx_bytes =
-                                    uplink_bytes_counter_->load(std::memory_order_relaxed);
+                                    st->wire_tx_bytes.load(std::memory_order_relaxed);
                                 if (cur_tx_bytes > st->pending_probe_tx_baseline) {
                                     st->pending_probe_tx_baseline = cur_tx_bytes;
                                     st->pending_probe_queued_ns = now;
                                 } else {
                                     const int64_t wedged_limit_ns =
-                                        std::max<int64_t>(4 * probe_timeout_ns, 12LL * kSecToNs);
+                                        std::max<int64_t>(4 * probe_timeout_ns, 250LL * kMsToNs);
                                     if (now - st->pending_probe_queued_ns >= wedged_limit_ns) {
                                         slot_stalls_.fetch_add(1, std::memory_order_relaxed);
                                         streams_to_close.push_back(st);
@@ -2661,7 +2733,7 @@ private:
                                 st->pending_probe_deadline_ns = 0;
                                 st->pending_probe_rx_baseline_ns = cur_rx;
                                 st->pending_probe_tx_baseline =
-                                    uplink_bytes_counter_->load(std::memory_order_relaxed);
+                                    st->wire_tx_bytes.load(std::memory_order_relaxed);
                                 pings_to_send.emplace_back(st, tok);
                             }
                         }
@@ -2685,7 +2757,7 @@ private:
             }
 
             if (wake_dialer) {
-                dialer_cv_.notify_all();
+                this->wake_dialer();
             }
             if (state_snap.has_value()) {
                 fire_state_callback(*state_snap);

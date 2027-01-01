@@ -3,8 +3,9 @@
 #include "packet.hpp"
 #include "session.hpp"
 
-#include <cstring>
 #include <algorithm>
+#include <cstring>
+#include <netinet/in.h>
 
 namespace kerlico::nitrogen {
 
@@ -80,9 +81,12 @@ uint64_t compute_flow_signature(uint64_t k0,
                                 uint32_t caller_hint) noexcept {
     uint8_t key_buf[48]{};
     size_t pos = 0;
-    const uint8_t ver = static_cast<uint8_t>(pkt[0] >> 4);
+    const uint8_t ver = pkt.empty() ? 0u : static_cast<uint8_t>(pkt[0] >> 4);
     if (ver == 4 && pkt.size() >= 20) {
         const size_t ihl = size_t(pkt[0] & 0x0Fu) * 4;
+        const uint16_t total_len = read_be16(pkt.data() + 2);
+        const size_t eff_len =
+            (total_len >= 20 && size_t(total_len) <= pkt.size()) ? size_t(total_len) : pkt.size();
         const uint8_t proto = pkt[9];
         const uint16_t frag_field = read_be16(pkt.data() + 6);
         const bool is_frag = (frag_field & 0x3FFFu) != 0;
@@ -97,19 +101,25 @@ uint64_t compute_flow_signature(uint64_t k0,
             // All fragments of one IPv4 datagram share `(src, dst, proto, frag_id)`.
             std::memcpy(key_buf + pos, pkt.data() + 4, 2);
             pos += 2;
-        } else if ((proto == IPPROTO_TCP || proto == IPPROTO_UDP || proto == 132) &&
-                   ihl + 4 <= pkt.size()) {
+        } else if (ihl >= 20 && ihl <= eff_len &&
+                   (proto == IPPROTO_TCP || proto == IPPROTO_UDP || proto == 132) &&
+                   eff_len - ihl >= 4) {
             std::memcpy(key_buf + pos, pkt.data() + ihl, 4);  // sport(2) + dport(2)
             pos += 4;
-        } else if (proto == IPPROTO_ICMP && ihl + 8 <= pkt.size() &&
-                   (pkt[ihl] == 8 || pkt[ihl] == 0)) {
+        } else if (ihl >= 20 && ihl <= eff_len && proto == IPPROTO_ICMP &&
+                   eff_len - ihl >= 8 && (pkt[ihl] == 8 || pkt[ihl] == 0)) {
             std::memcpy(key_buf + pos, pkt.data() + ihl + 4, 2);  // echo ID
             pos += 2;
         } else if (caller_hint != 0) {
-            std::memcpy(key_buf + pos, &caller_hint, 4);
+            write_be32(key_buf + pos, caller_hint);
             pos += 4;
         }
     } else if (ver == 6 && pkt.size() >= 40) {
+        const uint16_t payload_len = read_be16(pkt.data() + 4);
+        const size_t eff_len =
+            (payload_len > 0 || pkt[6] != 0)
+                ? std::min(pkt.size(), size_t(40) + size_t(payload_len))
+                : pkt.size();
         uint8_t next_hdr = pkt[6];
         size_t off = 40;
         bool is_frag = false;
@@ -118,19 +128,19 @@ uint64_t compute_flow_signature(uint64_t k0,
         // Bounded IPv6 extension-header walk (at most 8 headers).
         for (size_t depth = 0; depth < 8; ++depth) {
             if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
-                if (off + 2 > pkt.size()) break;
+                if (eff_len - off < 2) break;
                 const size_t hlen = (size_t(pkt[off + 1]) + 1) * 8;
-                if (hlen == 0 || off + hlen > pkt.size()) break;
+                if (hlen == 0 || hlen > eff_len - off) break;
                 next_hdr = pkt[off];
                 off += hlen;
             } else if (next_hdr == 51) {  // AH
-                if (off + 2 > pkt.size()) break;
+                if (eff_len - off < 2) break;
                 const size_t hlen = (size_t(pkt[off + 1]) + 2) * 4;
-                if (hlen == 0 || off + hlen > pkt.size()) break;
+                if (hlen == 0 || hlen > eff_len - off) break;
                 next_hdr = pkt[off];
                 off += hlen;
             } else if (next_hdr == 44) {  // IPv6 Fragment Header (8 bytes)
-                if (off + 8 > pkt.size()) break;
+                if (eff_len - off < 8) break;
                 const uint8_t inner_nh = pkt[off];
                 const uint16_t frag_off_m = read_be16(pkt.data() + off + 2);
                 frag_id = read_be32(pkt.data() + off + 4);
@@ -152,20 +162,31 @@ uint64_t compute_flow_signature(uint64_t k0,
         pos += 32;
 
         if (is_frag) {
-            key_buf[pos++] = static_cast<uint8_t>((frag_id >> 24) & 0xFFu);
-            key_buf[pos++] = static_cast<uint8_t>((frag_id >> 16) & 0xFFu);
-            key_buf[pos++] = static_cast<uint8_t>((frag_id >> 8) & 0xFFu);
-            key_buf[pos++] = static_cast<uint8_t>(frag_id & 0xFFu);
+            write_be32(key_buf + pos, frag_id);
+            pos += 4;
         } else if ((next_hdr == IPPROTO_TCP || next_hdr == IPPROTO_UDP || next_hdr == 132) &&
-                   off + 4 <= pkt.size()) {
+                   eff_len - off >= 4) {
             std::memcpy(key_buf + pos, pkt.data() + off, 4);
             pos += 4;
+        } else if (next_hdr == IPPROTO_ICMPV6 && eff_len - off >= 8 &&
+                   (pkt[off] == 128 || pkt[off] == 129)) {
+            std::memcpy(key_buf + pos, pkt.data() + off + 4, 2);  // echo ID
+            pos += 2;
         } else {
-            // Fall back to 20-bit IPv6 Flow Label (or caller hint).
-            key_buf[pos++] = static_cast<uint8_t>(pkt[1] & 0x0Fu);
-            key_buf[pos++] = pkt[2];
-            key_buf[pos++] = pkt[3];
+            // Fall back to 20-bit IPv6 Flow Label, or caller_hint when zero.
+            const uint8_t fl0 = static_cast<uint8_t>(pkt[1] & 0x0Fu);
+            if ((fl0 | pkt[2] | pkt[3]) != 0 || caller_hint == 0) {
+                key_buf[pos++] = fl0;
+                key_buf[pos++] = pkt[2];
+                key_buf[pos++] = pkt[3];
+            } else {
+                write_be32(key_buf + pos, caller_hint);
+                pos += 4;
+            }
         }
+    } else if (caller_hint != 0) {
+        write_be32(key_buf, caller_hint);
+        pos = 4;
     }
 
     uint64_t sig = siphash24(k0, k1, std::span<const uint8_t>(key_buf, pos));
@@ -174,8 +195,20 @@ uint64_t compute_flow_signature(uint64_t k0,
 }
 
 uint8_t BoundedFlowCache::pick_slot(uint64_t sig, uint32_t usable_mask) noexcept {
+    constexpr uint32_t kValidDataSlotsMask = ((1u << (kMaxDataSlots + 1)) - 1u) & ~1u;
+    usable_mask &= kValidDataSlotsMask;
     if (usable_mask == 0) return 0;
+    if (sig == 0) sig = 1;
+
     std::lock_guard<std::mutex> lock(mu_);
+    if (tick_ == UINT32_MAX) {
+        for (auto& s : sets_) {
+            for (auto& e : s) {
+                e.tick >>= 1;
+            }
+        }
+        tick_ >>= 1;
+    }
     const uint32_t now_tick = ++tick_;
     auto& set = sets_[sig & (kNumSets - 1)];
 

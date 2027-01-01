@@ -157,7 +157,7 @@ bool load_secret_key_file_32(const std::string& link_name,
         return false;
     }
 
-    int flags = O_RDONLY | O_CLOEXEC;
+    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
@@ -200,6 +200,9 @@ bool load_secret_key_file_32(const std::string& link_name,
 
     std::string_view sv(buf, static_cast<size_t>(total));
     if (!sv.empty() && sv.back() == '\n') {
+        sv.remove_suffix(1);
+    }
+    if (!sv.empty() && sv.back() == '\r') {
         sv.remove_suffix(1);
     }
 

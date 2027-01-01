@@ -7,7 +7,8 @@
 
 #include <cstring>
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define KERLICO_NITROGEN_NEON_LE 1
 #include <arm_neon.h>
 #endif
 
@@ -193,7 +194,7 @@ void derive_psk_alphabet(std::span<const uint8_t, 32> psk,
     OPENSSL_cleanse(stream, sizeof(stream));
 }
 
-#if defined(__aarch64__)
+#if defined(KERLICO_NITROGEN_NEON_LE)
 struct SpliceMasks {
     alignas(16) uint8_t keep_lo[17][16]{};
     alignas(16) uint8_t eq_pos[17][16]{};
@@ -360,7 +361,7 @@ void LowEntropyTable::encode_groups(uint64_t frame_seq,
                                     const uint8_t* __restrict raw_in,
                                     size_t groups,
                                     uint8_t* __restrict wire_out) const noexcept {
-#if defined(__aarch64__)
+#if defined(KERLICO_NITROGEN_NEON_LE)
     const uint8x16x4_t tbl_lo = vld1q_u8_x4(enc.data());
     const uint8x16x4_t tbl_hi = vld1q_u8_x4(enc.data() + 64);
     const uint8x16_t bias64 = vdupq_n_u8(64);
@@ -429,7 +430,7 @@ bool LowEntropyTable::decode_groups(uint64_t frame_seq,
                                     const uint8_t* wire_in,
                                     size_t groups,
                                     uint8_t* raw_out) const noexcept {
-#if defined(__aarch64__)
+#if defined(KERLICO_NITROGEN_NEON_LE)
     const uint8x16x4_t dt0 = vld1q_u8_x4(dec_tagged.data());
     const uint8x16x4_t dt1 = vld1q_u8_x4(dec_tagged.data() + 64);
     const uint8x16x4_t dt2 = vld1q_u8_x4(dec_tagged.data() + 128);
@@ -470,3 +471,5 @@ bool LowEntropyTable::decode_groups(uint64_t frame_seq,
 }
 
 }  // namespace kerlico::nitrogen
+
+#undef KERLICO_NITROGEN_NEON_LE

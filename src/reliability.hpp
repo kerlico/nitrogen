@@ -138,6 +138,7 @@ public:
 
 private:
     struct PendingParityBatch {
+        uint64_t reset_gen{0};
         uint64_t base_seq{0};
         uint32_t group_id{0};
         uint8_t actual_k{0};
@@ -147,6 +148,12 @@ private:
     };
 
     PendingParityBatch seal_current_block_locked();
+    bool emit_fenced(uint64_t expected_gen,
+                     uint8_t record_kind,
+                     std::span<const uint8_t> body,
+                     uint32_t flow_hash,
+                     uint8_t stripe_ordinal,
+                     bool prefer_diverse_carrier);
     void emit_parity_batch(const PendingParityBatch& batch);
     void timer_loop();
 
@@ -155,9 +162,12 @@ private:
 
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
+    std::atomic<uint64_t> reset_gen_{1};
+    std::atomic<uint32_t> inflight_emits_{0};
 
     std::mutex mu_;
     std::condition_variable cv_;
+    uint32_t reset_waiters_{0};
     uint64_t epoch_{0};
     uint64_t next_seq_{0};
     uint32_t next_group_id_{1};
@@ -222,7 +232,8 @@ private:
     static constexpr size_t kDedupWindowBits = 65536;
     static constexpr size_t kDedupWords = kDedupWindowBits / 64;  // 1024 words = 8 KiB
     static constexpr size_t kReorderRingSlots = 2048;
-    static constexpr size_t kFecGroupRingSize = 64;
+    static constexpr size_t kFecGroupRingSize = 256;
+    static constexpr uint64_t kMaxStaleFecGroupCreateDelta = kFecGroupRingSize;
 
     struct ReorderSlot {
         bool occupied{false};
@@ -234,16 +245,21 @@ private:
     struct RxFecGroup {
         uint32_t group_id{0};
         bool completed{false};
+        bool has_base_seq{false};
         uint8_t max_k{0};
         uint8_t known_actual_k{0};  // 0 until a parity frame or full max_k arrival confirms k
         uint8_t parity_m{0};
         uint16_t present_data_mask{0};
         uint8_t present_parity_mask{0};
+        uint64_t base_seq{0};
+        size_t max_data_coded_len{0};
+        size_t parity_coded_len{0};
         std::array<uint64_t, kMaxFecDataShards> data_seqs{};
         std::array<std::vector<uint8_t>, kMaxFecDataShards> data_pkts;
         std::array<std::vector<uint8_t>, kMaxFecParityShards> parity_payloads;
 
         void reset(uint32_t gid, uint8_t mk, uint8_t pm);
+        void mark_completed() noexcept;
     };
 
     bool is_duplicate_or_old_locked(uint64_t seq) const noexcept;
@@ -255,7 +271,8 @@ private:
                                       bool from_fec);
     void drain_ready_locked(int64_t now, bool force_expired);
     int64_t next_wakeup_deadline_locked() const noexcept;
-    RxFecGroup* find_or_create_fec_group_locked(uint32_t group_id, uint8_t max_k, uint8_t parity_m);
+    RxFecGroup* find_fec_group_locked(uint32_t group_id) noexcept;
+    RxFecGroup* create_fec_group_locked(uint32_t group_id, uint8_t max_k, uint8_t parity_m);
     void try_recover_fec_group_locked(RxFecGroup& grp, uint16_t mtu, int64_t now);
     void flush_delivery_queue_outside_lock(std::unique_lock<std::mutex>& lock);
     void timer_loop();
@@ -265,6 +282,7 @@ private:
 
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
+    std::atomic<uint64_t> reset_gen_{1};
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

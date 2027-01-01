@@ -87,7 +87,8 @@ struct alignas(64) LowEntropyTable {
     /// Decodes `17 * groups` wire bytes from `wire_in` into `15 * groups` raw bytes
     /// in `raw_out` starting at group index `start_group` of `frame_seq`.
     /// Returns `false` immediately if any of the 16 low-entropy lanes in a group
-    /// falls outside this table's 128-symbol alphabet. `wire_in` and `raw_out` may alias.
+    /// falls outside this table's 128-symbol alphabet. `raw_out` may equal `wire_in`
+    /// for in-place decoding, or must not overlap `wire_in`.
     bool decode_groups(uint64_t frame_seq,
                        size_t start_group,
                        const uint8_t* wire_in,

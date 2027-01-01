@@ -651,8 +651,8 @@ void test_config_validation_and_secret_hygiene() {
         assert(rk == kRecordIpv4 && rb == payload);
     }
 
-    // Reject insecure permissions, missing file, all-zero key, self-pin, legacy `framing`,
-    // inline secrets, and ensure secret contents/paths are never leaked in `err`!
+    // Reject insecure permissions, missing file, all-zero key, self-pin, unsupported `framing`,
+    // inline secrets, and ensure secret contents/paths are never leaked in `err`.
     {
         Stats st;
         std::string err;
@@ -679,8 +679,20 @@ void test_config_validation_and_secret_hygiene() {
         assert(!mod.make_link(s, st, err));
 
         s = base_spec();
-        s.settings["framing"] = "ipsec-tcp";  // legacy framing rejected
+        s.settings["framing"] = "ipsec-tcp";  // unsupported framing key rejected
         assert(!mod.validate_link(s, nullptr, err));
+
+        // CRLF line endings in secret files are accepted; IPv4-mapped IPv6
+        // `allowFrom` prefixes shorter than /96 are rejected.
+        TempSecretFile crlf_key(encode_base64_32(k1) + "\r\n");
+        s = base_spec();
+        s.settings["privateKeyFile"] = crlf_key.path;
+        assert(mod.make_link(s, st, err) != nullptr);
+
+        s = base_spec();
+        s.settings["allowFrom"] = nlohmann::json::array({"::ffff:10.0.0.0/32"});
+        assert(!mod.validate_link(s, nullptr, err));
+        assert(!mod.make_link(s, st, err));
 
         s = base_spec();
         s.settings["psk"] = encode_base64_32(k1);  // inline secret rejected

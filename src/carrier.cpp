@@ -99,10 +99,10 @@ void fast_random_bytes(uint8_t* dst, size_t len) noexcept {
                         since_reseed = 0;
                         counter = 0;
                     }
-                    const uint8_t zeros[sizeof(buf)]{};
+                    static constexpr uint8_t kZeros[sizeof(buf)]{};
                     uint8_t nonce[12]{};
                     write_le64(nonce, counter++);
-                    CRYPTO_chacha_20(buf, zeros, sizeof(buf), key, nonce, 0);
+                    CRYPTO_chacha_20(buf, kZeros, sizeof(buf), key, nonce, 0);
                     pos = 0;
                     since_reseed += sizeof(buf);
                 }
@@ -294,9 +294,16 @@ void derive_authenticated_handshake_suffix(const uint8_t suffix_key[32],
                                            uint8_t* out) noexcept {
     if (len == 0) return;
     if (!low_entropy) {
-        const uint8_t zeros[128]{};
+        static constexpr uint8_t kZeros128[128]{};
         const uint8_t nonce[12]{};
-        CRYPTO_chacha_20(out, zeros, len, suffix_key, nonce, 0);
+        uint32_t ctr = 0;
+        size_t off = 0;
+        while (off < len) {
+            const size_t chunk = std::min<size_t>(len - off, sizeof(kZeros128));
+            CRYPTO_chacha_20(out + off, kZeros128, chunk, suffix_key, nonce, ctr);
+            off += chunk;
+            ctr += static_cast<uint32_t>(sizeof(kZeros128) / 64);
+        }
         return;
     }
 
@@ -721,8 +728,11 @@ CarrierDirectionState& CarrierDirectionState::operator=(CarrierDirectionState&& 
     reset();
     if (other.initialized_) {
         (void)init(other.cipher_, other.aead_key_, other.mask_key_,
-                   std::array<uint8_t, 32>{}, other.low_entropy_);
-        codec_ = other.codec_;
+                   std::array<uint8_t, 32>{}, /*low_entropy=*/false);
+        low_entropy_ = other.low_entropy_;
+        if (low_entropy_) {
+            codec_ = other.codec_;
+        }
         mask_buf_ = other.mask_buf_;
         mask_block_counter_ = other.mask_block_counter_;
         mask_pos_ = other.mask_pos_;
@@ -975,11 +985,12 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
             error = "invalid logical record kind or size";
             return false;
         }
-        logical_bytes += 3 + r.body.size();
-    }
-    if (logical_bytes > kCarrierMaxPlaintextBytes) {
-        error = "batch exceeds maximum frame size";
-        return false;
+        const size_t rec_len = 3 + r.body.size();
+        if (rec_len > kCarrierMaxPlaintextBytes - logical_bytes) {
+            error = "batch exceeds maximum frame size";
+            return false;
+        }
+        logical_bytes += rec_len;
     }
 
     size_t extra_inner_pad = 0;
@@ -1030,6 +1041,12 @@ bool CarrierSession::seal_batch(std::span<const LogicalRecordView> records,
     const size_t raw_frame_len = kFrameOverhead + plain_len;
     tx_raw_scratch_.resize(raw_frame_len);
     const uint64_t frame_seq = tx_.counter();
+    if (frame_seq >= kCarrierHardFrameLimit) {
+        OPENSSL_cleanse(tx_plain_scratch_.data(), tx_plain_scratch_.size());
+        OPENSSL_cleanse(tx_raw_scratch_.data(), tx_raw_scratch_.size());
+        error = "carrier AEAD seal failed or frame budget exhausted";
+        return false;
+    }
     const uint32_t hdr24 = (static_cast<uint32_t>(plain_len) & 0x7FFFu) |
                            ((static_cast<uint32_t>(outer_suffix_len) & 0x3Fu) << 15) |
                            (kDataHdrCheckBits << 21);

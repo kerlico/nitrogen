@@ -10,8 +10,10 @@
 //      BGP control migration when primary landing dies mid-session (`session_epoch == 1`).
 
 #include "carrier.hpp"
+#include "flow.hpp"
 #include "kerlico/module/module.hpp"
 #include "kerlico/outbound/outbound.hpp"
+#include "packet.hpp"
 #include "reliability.hpp"
 
 #include <openssl/rand.h>
@@ -971,26 +973,354 @@ void test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh() {
     }
 }
 
+// ----------------------------------------------------------------- Test 7 ---
+
+void test_fec_validation_stale_unfreeze_jitter_head_close_and_reset_fence() {
+    // 7a. Invalid FEC group metadata on `REL_DATA` / `REL_PARITY` must fail before mutating
+    //     receiver state or delivering the offending packet.
+    {
+        LinkReliabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = LinkReliabilityMode::Fec;
+        cfg.window_ms = 5;
+        cfg.jitter_buffer_ms = 0;
+
+        std::vector<uint32_t> delivered;
+        ReliabilityReceiver rx(cfg, [&](std::span<const uint8_t> pkt) {
+            std::vector<uint8_t> copy(pkt.begin(), pkt.end());
+            delivered.push_back(extract_seq_tag(copy));
+        });
+        rx.reset_session(1360);
+
+        auto make_fec_data = [](uint64_t seq, uint32_t grp, uint8_t shard, uint8_t max_k,
+                                uint8_t parity_m, const std::vector<uint8_t>& pkt) {
+            std::vector<uint8_t> body(kRelHeaderBytes + pkt.size(), 0);
+            write_be64(body.data(), seq);
+            write_be32(body.data() + 8, grp);
+            body[12] = shard;
+            body[13] = max_k;
+            body[14] = parity_m;
+            std::memcpy(body.data() + kRelHeaderBytes, pkt.data(), pkt.size());
+            return body;
+        };
+
+        // Establish group 1 with `(max_k = 4, parity_m = 1)` on shard 0 (`seq = 0`).
+        assert(rx.on_rel_data(make_fec_data(0, 1, 0, 4, 1, make_ipv4_packet(10, 48)), 1360));
+        assert((delivered == std::vector<uint32_t>{10}));
+        assert(rx.stats().delivered_packets == 1);
+
+        // Conflicting `max_k` (`3 != 4`) on `seq = 1` must be rejected WITHOUT delivering `seq = 1`.
+        assert(!rx.on_rel_data(make_fec_data(1, 1, 1, 3, 1, make_ipv4_packet(11, 48)), 1360));
+        assert(delivered.size() == 1);
+        assert(rx.stats().delivered_packets == 1);
+
+        // Non-monotonic shard sequence (`shard 2` claiming `seq = 0 <= shard 0`'s `seq = 0`) fails
+        // without corrupting group state; valid `seq = 1` for `shard 1` still succeeds afterward.
+        assert(!rx.on_rel_data(make_fec_data(0, 1, 2, 4, 1, make_ipv4_packet(12, 48)), 1360));
+        assert(rx.on_rel_data(make_fec_data(1, 1, 1, 4, 1, make_ipv4_packet(11, 48)), 1360));
+        assert((delivered == std::vector<uint32_t>{10, 11}));
+
+        // Parity claiming wrong `base_seq` (`5 != 0`) or truncated `coded.size()` fails cleanly.
+        std::vector<uint8_t> bad_base_parity(kRelHeaderBytes + kRelVirtualPrefixBytes + 28 + 48, 0);
+        write_be64(bad_base_parity.data(), 5);
+        write_be32(bad_base_parity.data() + 8, 1);
+        bad_base_parity[12] = 0;
+        bad_base_parity[13] = 2;
+        bad_base_parity[14] = 1;
+        bad_base_parity[15] = 4;
+        assert(!rx.on_rel_parity(bad_base_parity, 1360));
+
+        std::vector<uint8_t> short_parity(kRelHeaderBytes + kRelVirtualPrefixBytes + 28 + 16, 0);
+        write_be64(short_parity.data(), 0);
+        write_be32(short_parity.data() + 8, 1);
+        short_parity[12] = 0;
+        short_parity[13] = 2;
+        short_parity[14] = 1;
+        short_parity[15] = 4;
+        assert(!rx.on_rel_parity(short_parity, 1360));
+    }
+
+    // 7b. Delayed frames from a long-stalled TCP stream (> 256 groups old) must not evict
+    //     currently active in-flight FEC groups waiting for parity recovery.
+    {
+        LinkReliabilityConfig tx_cfg;
+        tx_cfg.enabled = true;
+        tx_cfg.mode = LinkReliabilityMode::Fec;
+        tx_cfg.window_ms = 20;
+        tx_cfg.flush_ms = 2;
+        tx_cfg.data_shards = 4;
+        tx_cfg.parity_shards = 1;
+
+        struct CapturedFrame {
+            uint8_t kind{0};
+            std::vector<uint8_t> body;
+        };
+        std::vector<CapturedFrame> tx_frames;
+        ReliabilitySender tx(tx_cfg, [&](uint8_t kind, std::span<const uint8_t> body, uint32_t,
+                                         uint8_t, bool) {
+            tx_frames.push_back(CapturedFrame{kind, std::vector<uint8_t>(body.begin(), body.end())});
+            return true;
+        });
+
+        std::vector<uint32_t> delivered;
+        ReliabilityReceiver rx(tx_cfg, [&](std::span<const uint8_t> pkt) {
+            std::vector<uint8_t> copy(pkt.begin(), pkt.end());
+            delivered.push_back(extract_seq_tag(copy));
+        });
+        tx.reset_session(1);
+        rx.reset_session(1360, 1);
+
+        // Disabled/off sender and out-of-range packets must return false without emitting.
+        {
+            LinkReliabilityConfig off_cfg = tx_cfg;
+            off_cfg.enabled = false;
+            ReliabilitySender off_tx(off_cfg, [&](uint8_t, std::span<const uint8_t>, uint32_t,
+                                                  uint8_t, bool) { return true; });
+            assert(!off_tx.send_packet(make_ipv4_packet(1, 48), 1));
+            std::vector<uint8_t> tiny(12, 0x45);
+            assert(!tx.send_packet(tiny, 1, 1));
+        }
+
+        // Transmit 320 complete 4-shard FEC groups (`1280` packets), holding back shard 0 of
+        // groups `1..300` as if stalled on a frozen TCP stream while healthy streams recover them.
+        std::vector<CapturedFrame> delayed_stale_frames;
+        for (uint32_t g = 0; g < 320; ++g) {
+            tx_frames.clear();
+            for (uint32_t s = 0; s < 4; ++s) {
+                assert(tx.send_packet(make_ipv4_packet(g * 4 + s, 64), 0x1234u, 1));
+            }
+            assert(tx_frames.size() == 5);  // 4 REL_DATA + 1 REL_PARITY
+            if (g < 300) {
+                delayed_stale_frames.push_back(tx_frames[0]);
+                delayed_stale_frames.push_back(tx_frames[4]);
+                for (size_t idx = 1; idx < 5; ++idx) {
+                    const auto& f = tx_frames[idx];
+                    assert(f.kind == kRecordRelData ? rx.on_rel_data(f.body, 1360, 1)
+                                                    : rx.on_rel_parity(f.body, 1360, 1));
+                }
+            } else {
+                for (const auto& f : tx_frames) {
+                    assert(f.kind == kRecordRelData ? rx.on_rel_data(f.body, 1360, 1)
+                                                    : rx.on_rel_parity(f.body, 1360, 1));
+                }
+            }
+        }
+        assert(delivered.size() == 1280);
+
+        // Group 321 arrives with shard 0 lost and parity still in flight.
+        tx_frames.clear();
+        for (uint32_t s = 0; s < 4; ++s) {
+            assert(tx.send_packet(make_ipv4_packet(1280 + s, 64), 0x1234u, 1));
+        }
+        assert(tx_frames.size() == 5);
+        for (size_t idx = 1; idx < 4; ++idx) {
+            assert(rx.on_rel_data(tx_frames[idx].body, 1360, 1));
+        }
+
+        // Now burst all 600 ancient delayed `REL_DATA` + `REL_PARITY` frames from groups `1..300`.
+        for (const auto& stale : delayed_stale_frames) {
+            assert(stale.kind == kRecordRelData ? rx.on_rel_data(stale.body, 1360, 1)
+                                                : rx.on_rel_parity(stale.body, 1360, 1));
+        }
+
+        // Group 321 MUST still be resident in `fec_groups_` and recover packet `1280` on parity arrival.
+        assert(rx.on_rel_parity(tx_frames[4].body, 1360, 1));
+        assert(delivered.size() == 1284);
+        for (uint32_t i = 0; i < 1284; ++i) {
+            assert(delivered[i] == i);
+        }
+
+        // Session reset must discard any open partial sender block so its flush timer never leaks
+        // stale epoch-1 parity into epoch 2.
+        tx.start();
+        tx_frames.clear();
+        assert(tx.send_packet(make_ipv4_packet(9000, 64), 0x55u, 1));
+        assert(tx_frames.size() == 1);
+        tx.reset_session(2);
+        tx_frames.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        assert(tx_frames.empty());
+        tx.stop();
+    }
+
+    // 7c. Head-gap closure under `jitterBufferMs > 0` when `(head_arrival + jitter) > (gap + window)`
+    //     must sleep cleanly without timer busy-spin and flush subsequent expired gaps on playout.
+    {
+        LinkReliabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = LinkReliabilityMode::Fec;
+        cfg.window_ms = 6;
+        cfg.jitter_buffer_ms = 5;
+
+        std::mutex mu;
+        std::vector<uint32_t> got;
+        ReliabilityReceiver rx(cfg, [&](std::span<const uint8_t> pkt) {
+            std::vector<uint8_t> copy(pkt.begin(), pkt.end());
+            std::lock_guard<std::mutex> lock(mu);
+            got.push_back(extract_seq_tag(copy));
+        });
+        rx.start();
+        rx.reset_session(1360);
+
+        auto wrap_rel_data = [](uint64_t seq, const std::vector<uint8_t>& pkt) {
+            std::vector<uint8_t> body(kRelHeaderBytes + pkt.size(), 0);
+            write_be64(body.data(), seq);
+            std::memcpy(body.data() + kRelHeaderBytes, pkt.data(), pkt.size());
+            return body;
+        };
+
+        // `seq = 1` and `seq = 3` arrive at `t0` (`seq = 2` permanently lost); `seq = 0` arrives
+        // at `t0 + 3 ms` so `head_arrival + jitter = 8 ms > gap_opened + window = 6 ms`.
+        assert(rx.on_rel_data(wrap_rel_data(1, make_ipv4_packet(201, 48)), 1360));
+        assert(rx.on_rel_data(wrap_rel_data(3, make_ipv4_packet(203, 48)), 1360));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        assert(rx.on_rel_data(wrap_rel_data(0, make_ipv4_packet(200, 48)), 1360));
+
+        assert(wait_until([&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            return got.size() == 3;
+        }, 200));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            assert((got == std::vector<uint32_t>{200, 201, 203}));
+        }
+        rx.stop();
+    }
+}
+
+// ----------------------------------------------------------------- Test 8 ---
+
+void test_flow_signature_bounds_and_bounded_flow_cache() {
+    const uint64_t k0 = 0x0123456789abcdefULL;
+    const uint64_t k1 = 0xfedcba9876543210ULL;
+
+    // 8a. Empty, short, and malformed-IHL packets never read out of bounds or alias IPv4 header
+    //     fields (`Identification` / `TTL`) as L4 transport ports.
+    const uint64_t s_empty0 = compute_flow_signature(k0, k1, {}, 0);
+    const uint64_t s_empty_h1 = compute_flow_signature(k0, k1, {}, 111);
+    const uint64_t s_empty_h2 = compute_flow_signature(k0, k1, {}, 222);
+    assert(s_empty0 != 0 && s_empty_h1 != 0 && s_empty_h2 != 0);
+    assert(s_empty_h1 != s_empty_h2);
+
+    std::vector<uint8_t> bad_ihl_a(24, 0);
+    bad_ihl_a[0] = 0x41;  // ver = 4, malformed IHL = 4 bytes (< 20)
+    write_be16(bad_ihl_a.data() + 2, 24);
+    write_be16(bad_ihl_a.data() + 4, 0x1111);  // IPv4 ID
+    bad_ihl_a[8] = 64;
+    bad_ihl_a[9] = IPPROTO_TCP;
+    std::vector<uint8_t> bad_ihl_b = bad_ihl_a;
+    write_be16(bad_ihl_b.data() + 4, 0x2222);  // Different per-packet IPv4 ID at bytes 4..5
+    assert(compute_flow_signature(k0, k1, bad_ihl_a, 0) ==
+           compute_flow_signature(k0, k1, bad_ihl_b, 0));
+
+    // Trailing padding past IPv4 `total_len = 20` must not be misread as TCP ports.
+    std::vector<uint8_t> padded_v4_a(32, 0);
+    padded_v4_a[0] = 0x45;
+    write_be16(padded_v4_a.data() + 2, 20);
+    padded_v4_a[9] = IPPROTO_TCP;
+    std::vector<uint8_t> padded_v4_b = padded_v4_a;
+    padded_v4_b[20] = 0xAA;
+    padded_v4_b[22] = 0xBB;
+    assert(compute_flow_signature(k0, k1, padded_v4_a, 0) ==
+           compute_flow_signature(k0, k1, padded_v4_b, 0));
+
+    // 8b. IPv6 extension-header walk, non-first fragment affinity, ICMPv6 echo ID, and
+    //     zero-flow-label `caller_hint` fallback.
+    auto make_base_v6 = [](uint8_t next_hdr, uint16_t payload_len) {
+        std::vector<uint8_t> p(40 + payload_len, 0);
+        p[0] = 0x60;
+        write_be16(p.data() + 4, payload_len);
+        p[6] = next_hdr;
+        p[7] = 64;
+        p[8] = 0xfd;
+        p[23] = 0x01;
+        p[24] = 0xfd;
+        p[39] = 0x02;
+        return p;
+    };
+
+    // Fragment 1 (`offset = 0, M = 1`) and Fragment 2 (`offset = 185, M = 0`) of one IPv6 datagram
+    // with a Destination Options header in the fragmentable part must produce identical signatures.
+    auto frag1 = make_base_v6(44, 24);
+    frag1[40] = 60;  // FragHdr.next_hdr = DestOpts
+    write_be16(frag1.data() + 42, 0x0001u);  // offset = 0, M = 1
+    write_be32(frag1.data() + 44, 0xCAFEBABEu);
+    frag1[48] = IPPROTO_TCP;
+    frag1[49] = 0;  // 8-byte DestOpts
+    write_be16(frag1.data() + 56, 12345);
+    write_be16(frag1.data() + 58, 443);
+
+    auto frag2 = make_base_v6(44, 16);
+    frag2[40] = 60;  // Same FragHdr.next_hdr per RFC 8200 §4.5
+    write_be16(frag2.data() + 42, static_cast<uint16_t>(185u << 3));  // offset = 185, M = 0
+    write_be32(frag2.data() + 44, 0xCAFEBABEu);
+    assert(compute_flow_signature(k0, k1, frag1, 0) ==
+           compute_flow_signature(k0, k1, frag2, 0));
+
+    // Truncated IPv6 extension header (`pkt` sliced mid-extension) safely stops without OOB read.
+    std::vector<uint8_t> trunc_v6(frag1.begin(), frag1.begin() + 45);
+    assert(compute_flow_signature(k0, k1, trunc_v6, 0) != 0);
+
+    // ICMPv6 Echo Request (`128`) and Echo Reply (`129`) distinguish concurrent `ping6` IDs, and
+    // zero Flow Label non-port IPv6 packets honor `caller_hint`.
+    auto icmp6_a = make_base_v6(IPPROTO_ICMPV6, 8);
+    icmp6_a[40] = 128;
+    write_be16(icmp6_a.data() + 44, 0x1001);
+    auto icmp6_b = icmp6_a;
+    write_be16(icmp6_b.data() + 44, 0x1002);
+    assert(compute_flow_signature(k0, k1, icmp6_a, 0) !=
+           compute_flow_signature(k0, k1, icmp6_b, 0));
+
+    auto esp_v6 = make_base_v6(50, 16);  // IPsec ESP with zero 20-bit Flow Label
+    assert(compute_flow_signature(k0, k1, esp_v6, 10) !=
+           compute_flow_signature(k0, k1, esp_v6, 20));
+
+    // 8c. `BoundedFlowCache`: `sig == 0` sentinel safety, invalid slot-0/high mask filtering,
+    //     and sticky affinity + HRW failover when an assigned slot drops from `usable_mask`.
+    BoundedFlowCache cache;
+    assert(cache.pick_slot(0, 0) == 0);
+    assert(cache.pick_slot(0, 1u) == 0);  // bit 0 is control slot, never a valid data slot
+    assert(cache.pick_slot(0, 1u << 20) == 0);
+
+    const uint32_t mask_1_to_4 = 0b11110u;
+    const uint8_t s0_first = cache.pick_slot(0, mask_1_to_4);
+    assert(s0_first >= 1 && s0_first <= 4);
+    // Colliding another flow into set 1 must NOT overwrite or alias `sig == 0` (`-> 1`).
+    (void)cache.pick_slot(1 + BoundedFlowCache::kNumSets, mask_1_to_4);
+    assert(cache.pick_slot(0, mask_1_to_4) == s0_first);
+
+    // Removing `s0_first` from `usable_mask` must deterministically reassign to a surviving slot.
+    const uint32_t mask_without_first = mask_1_to_4 & ~(1u << s0_first);
+    const uint8_t s0_reassigned = cache.pick_slot(0, mask_without_first);
+    assert(s0_reassigned >= 1 && s0_reassigned <= 4 && s0_reassigned != s0_first);
+}
+
 }  // namespace
 
 int main() {
-    std::printf("[1/6] GF(2^8) split-nibble SIMD & Cauchy RS variable-length 4-erasure algebra...\n");
+    std::printf("[1/8] GF(2^8) split-nibble SIMD & Cauchy RS variable-length 4-erasure algebra...\n");
     test_gf256_simd_and_cauchy_erasure_algebra();
 
-    std::printf("[2/6] Dual-slot 450ms TCP freeze -> hitless <5ms Cauchy FEC recovery (0%% loss)...\n");
+    std::printf("[2/8] Dual-slot 450ms TCP freeze -> hitless <5ms Cauchy FEC recovery (0%% loss)...\n");
     test_dual_slot_400ms_freeze_hitless_5ms_recovery();
 
-    std::printf("[3/6] Bounded 5ms playout hold ceiling & jitterBufferMs smoothing...\n");
+    std::printf("[3/8] Bounded 5ms playout hold ceiling & jitterBufferMs smoothing...\n");
     test_bounded_5ms_gap_expiry_and_jitter_buffer();
 
-    std::printf("[4/6] Adaptive 1+1 PRP + Cauchy FEC over PSK & nested raw mode...\n");
+    std::printf("[4/8] Adaptive 1+1 PRP + Cauchy FEC over PSK & nested raw mode...\n");
     test_adaptive_mode_psk_and_raw_nested();
 
-    std::printf("[5/6] Multi-landing striping, queue rescue & hitless slot-0 cross-landing failover...\n");
+    std::printf("[5/8] Multi-landing striping, queue rescue & hitless slot-0 cross-landing failover...\n");
     test_multi_landing_striping_and_hitless_slot0_failover();
 
-    std::printf("[6/6] Dedup bitmap non-64 wrap, UINT64_MAX/huge-seq DoS guard & jitter refresh...\n");
+    std::printf("[6/8] Dedup bitmap non-64 wrap, UINT64_MAX/huge-seq DoS guard & jitter refresh...\n");
     test_dedup_bitmap_non64_wrap_seq_dos_and_jitter_refresh();
+
+    std::printf("[7/8] Pre-stage FEC validation, stale-unfreeze ring safety, jitter head-close & reset fence...\n");
+    test_fec_validation_stale_unfreeze_jitter_head_close_and_reset_fence();
+
+    std::printf("[8/8] IPv4/IPv6 flow signature bounds & BoundedFlowCache sentinel/mask invariants...\n");
+    test_flow_signature_bounds_and_bounded_flow_cache();
 
     std::printf("ALL NITROGEN 5MS HITLESS RELIABILITY TESTS PASSED.\n");
     return 0;

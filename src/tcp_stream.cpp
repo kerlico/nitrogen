@@ -67,7 +67,11 @@ public:
             if (aborted_.load(std::memory_order_acquire)) return 0;
             const int wait_rc = abort_pipe_.wait_readable(fd_, -1);
             if (wait_rc <= 0) return 0;
-            ssize_t n = ::recv(fd_, buffer, capacity, 0);
+            int recv_flags = 0;
+#ifdef MSG_DONTWAIT
+            recv_flags |= MSG_DONTWAIT;
+#endif
+            ssize_t n = ::recv(fd_, buffer, capacity, recv_flags);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -234,7 +238,12 @@ DialedLinkStream dial_fallback_direct_tcp(const std::string& host,
     }
 
     DialedLinkStream out;
-    out.stream = adopt_tcp_stream(fd, single_stream_lowat);
+    try {
+        out.stream = adopt_tcp_stream(fd, single_stream_lowat);
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
     out.sharing = CarrierSharing::Dedicated;
     return out;
 }
@@ -293,7 +302,7 @@ int bind_and_listen_tcp(const std::string& listen_ip, uint16_t port, std::string
 }
 
 bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
-    if (text.empty()) return false;
+    if (text.empty() || text.find('\0') != std::string_view::npos) return false;
     const auto slash = text.find('/');
     const std::string addr_str(
         (slash == std::string_view::npos) ? text : text.substr(0, slash));
@@ -317,6 +326,7 @@ bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
     if (slash != std::string_view::npos) {
         const std::string_view pfx_part = text.substr(slash + 1);
         if (pfx_part.empty() || pfx_part.size() > 3) return false;
+        if (pfx_part.size() > 1 && pfx_part.front() == '0') return false;
         pfx = 0;
         for (char c : pfx_part) {
             if (c < '0' || c > '9') return false;
@@ -328,7 +338,8 @@ bool parse_allow_from_cidr(std::string_view text, AllowCidrRule& out) noexcept {
     // Normalize IPv4-mapped IPv6 rules (`::ffff:a.b.c.d` with prefix in `96..128`)
     // to canonical IPv4 so they match both native IPv4 and dual-stack `::ffff:` peers.
     static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
-    if (fam == 6 && pfx >= 96 && std::memcmp(raw_bytes, kV4MappedPrefix, 12) == 0) {
+    if (fam == 6 && std::memcmp(raw_bytes, kV4MappedPrefix, 12) == 0) {
+        if (pfx < 96) return false;
         fam = 4;
         pfx -= 96;
         std::memmove(raw_bytes, raw_bytes + 12, 4);

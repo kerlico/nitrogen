@@ -9,7 +9,8 @@
 
 namespace kerlico::nitrogen {
 
-// The caller must validate the entire IP packet before deriving a signature.
+// Extracts a keyed 5-tuple or fragment signature from an IPv4 or IPv6 packet.
+// Truncated or non-IP inputs fall back to available fields and caller_hint without OOB reads.
 uint64_t compute_flow_signature(uint64_t k0, uint64_t k1,
                                 std::span<const uint8_t> pkt, uint32_t caller_hint) noexcept;
 
