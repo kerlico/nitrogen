@@ -4,7 +4,7 @@
 
 ## 1. 适用范围
 
-[Kerlico](https://github.com/kerlico/kerlico/blob/main/docs/zh/architecture.md) 在 `links.<name>` 下通过 `"protocol": "nitrogen"` 注册 `kerlico/nitrogen`。每条经过认证的 TCP 链路通过直连 TCP、已有落地或上游协助的 P2P 传输 IPv4/IPv6 中转报文和带内 MP-BGP 字节流。
+[Kerlico](https://github.com/kerlico/kerlico/blob/main/docs/zh/architecture.md) 在 `links.<name>` 下通过 `"protocol": "nitrogen"` 注册 `kerlico/nitrogen`。每条经过认证的 TCP 链路通过直连 TCP、已有落地或上游协助的 P2P 传输 IPv4/IPv6 中转报文和带内 MP-BGP 字节流。在混合传输组网中，Nitrogen 用作 UDP/Fake-TCP 存在严重乱序、中间盒严格仅放行真实 TCP 或需要低熵伪装链路时的真实 TCP 备用传输，而常规链路默认使用 `kerlico/wireguard`（`transport: "faketcp"` 或 `"udp"`）。
 
 两端使用固定的 X25519 静态密钥（`privateKeyFile` 和 `peerPublicKey`）、32 字节预共享密钥（`pskFile`）或两者组合进行认证。每条连接都使用新的临时 X25519 密钥实现前向保密。承载层将记录合并为约 `16 KiB` 的帧，使用 `AES-256-GCM`（默认）或 `ChaCha20-Poly1305` 加密。默认开启的 `lowEntropy` 还启用 `15-to-17` 编码、可打印字符前导和后缀，以及握手分段写入。
 

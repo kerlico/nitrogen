@@ -4,6 +4,8 @@
 
 `nitrogen` 在 `links.<name>` 下连接 [Kerlico](https://github.com/kerlico/kerlico) 路由器。它通过直连 TCP、已有落地或上游协助的 P2P 打洞传输 IPv4/IPv6 报文和带内 MP-BGP 字节流，不提供代理入站或落地拨号功能。
 
+> **何时使用 Nitrogen 与 WireGuard Fake-TCP：** 常规组网链路优先使用 `wireguard`（`transport: "faketcp"` 或 `"udp"`），避免 TCP-over-TCP 拥塞干扰。`nitrogen` 作为真实 TCP 备用传输，适用于 UDP/Fake-TCP 存在严重乱序、中间盒严格仅放行真实 TCP 或需要低熵伪装的链路；在 WireGuard 与 Nitrogen 混合跳点的中转路由器上，可开启 `bgp.transitTcpPep` 并设置 `onlyOnTransportMismatch: true`。
+
 - 每条 TCP 流都用临时 X25519 密钥完成具备前向保密性的 1-RTT 握手。身份验证可以使用 32 字节预共享密钥、固定的 X25519 静态密钥，也可以两者并用。
 - 默认的 `15-to-17` 低熵编码器处理经过认证的批次。每批最多 `32` 条记录，明文上限为 `16,436 B`。默认密码算法为 `AES-256-GCM`，也可选用 `ChaCha20-Poly1305`。
 - 一个会话包含一条控制流和最多 `16` 条数据流。可选的 `reliability` 功能结合 Cauchy Reed-Solomon 纠删恢复和报文复制，默认接收窗口为 `5 ms`。
