@@ -18,13 +18,18 @@ namespace kerlico::nitrogen {
 inline constexpr size_t kMaxSlotIpQueuePackets = 3072;
 inline constexpr size_t kMaxSlotIpQueueBytes = 4 * 1024 * 1024;
 inline constexpr size_t kMaxSlotRecPoolEntries = 512;
+inline constexpr size_t kMaxSlotRecycledBufBytes = 9216;
 inline constexpr size_t kSlotFairQueueBuckets = 64;
 inline constexpr size_t kMaxControlQueueFrames = 512;
 inline constexpr size_t kReservedBgpAckControlFrames = 64;
 inline constexpr size_t kMaxTxCoalesceRecords = 32;
 inline constexpr size_t kMaxTxSuperWriteFrames = 4;
 inline constexpr int64_t kSlotWriteCongestedNs = 25'000'000LL;
+inline constexpr int64_t kSlotSojournCongestedNs = 80'000'000LL;
 inline constexpr size_t kSlotQueueCongestedBytes = 512 * 1024;
+inline constexpr int64_t kSlotAqmTargetSojournNs = 250'000'000LL;
+inline constexpr int64_t kSlotAqmIntervalNs = 300'000'000LL;
+inline constexpr size_t kSlotAqmMinQueueBytes = 1536 * 1024;
 
 struct QueuedControlFrame {
     uint8_t kind{0};
@@ -33,6 +38,7 @@ struct QueuedControlFrame {
 
 struct QueuedDataRecord {
     uint8_t kind{0};
+    int64_t enqueue_ns{0};
     std::vector<uint8_t> body;
 };
 
@@ -86,6 +92,7 @@ struct SlotStream {
     std::atomic<bool> closed{false};
     std::atomic<bool> draining{false};
     std::atomic<int64_t> active_write_since_ns{0};
+    std::atomic<int64_t> atomic_sojourn_ns{0};
     std::atomic<size_t> atomic_queued_bytes{0};
     std::atomic<size_t> atomic_queued_packets{0};
     std::atomic<uint64_t> payload_tx_records{0};
@@ -105,7 +112,7 @@ struct SlotStream {
     }
 
     static void recycle_local_buffer(std::vector<uint8_t>&& buf) noexcept {
-        if (buf.capacity() == 0 || buf.capacity() > 4096) return;
+        if (buf.capacity() == 0 || buf.capacity() > kMaxSlotRecycledBufBytes) return;
         auto& bufs = tls_rec_cache().bufs;
         if (bufs.size() < ThreadRecCache::kMaxEntries) {
             buf.clear();
@@ -119,6 +126,9 @@ struct SlotStream {
             return true;
         }
         if (atomic_queued_bytes.load(std::memory_order_relaxed) >= kSlotQueueCongestedBytes) {
+            return true;
+        }
+        if (atomic_sojourn_ns.load(std::memory_order_relaxed) >= kSlotSojournCongestedNs) {
             return true;
         }
         const int64_t ws = active_write_since_ns.load(std::memory_order_relaxed);
@@ -204,6 +214,8 @@ struct SlotStream {
         size_t evicted = 0;
         bool refresh_ts = false;
         bool ok = false;
+        const int64_t now = enqueue_time_ns();
+        rec.enqueue_ns = now;
         {
             std::lock_guard<std::mutex> lock(tx_mu);
             if (closed.load(std::memory_order_relaxed)) {
@@ -217,7 +229,7 @@ struct SlotStream {
             wake = ok && writer_waiting;
         }
         if (refresh_ts) {
-            last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
+            last_payload_enqueue_ns.store(now, std::memory_order_relaxed);
         }
         if (evicted_out != nullptr) *evicted_out = evicted;
         if (wake) tx_cv.notify_one();
@@ -237,6 +249,7 @@ struct SlotStream {
         size_t accepted = 0;
         size_t dropped = 0;
         bool refresh_ts = false;
+        const int64_t now = enqueue_time_ns();
         {
             std::lock_guard<std::mutex> lock(tx_mu);
             if (closed.load(std::memory_order_relaxed)) {
@@ -245,6 +258,7 @@ struct SlotStream {
             }
             replenish_tls_cache_locked();
             for (auto& it : items) {
+                it.rec.enqueue_ns = now;
                 size_t evicted = 0;
                 const bool ok =
                     enqueue_prepared_locked(std::move(it.rec), it.flow_sig, evicted, refresh_ts);
@@ -260,7 +274,7 @@ struct SlotStream {
             wake = (accepted > 0) && writer_waiting;
         }
         if (refresh_ts) {
-            last_payload_enqueue_ns.store(enqueue_time_ns(), std::memory_order_relaxed);
+            last_payload_enqueue_ns.store(now, std::memory_order_relaxed);
         }
         if (dropped_out != nullptr) *dropped_out = dropped;
         if (wake) tx_cv.notify_one();
@@ -321,14 +335,17 @@ struct SlotStream {
                          std::vector<QueuedDataRecord>& data_records,
                          std::array<FrameBatchSlice, kMaxTxSuperWriteFrames>& frames,
                          size_t& frame_count,
-                         size_t max_frames = kMaxTxSuperWriteFrames) {
+                         size_t max_frames = kMaxTxSuperWriteFrames,
+                         size_t* aqm_drops_out = nullptr) {
         ctrl.reset();
         frame_count = 0;
+        if (aqm_drops_out != nullptr) *aqm_drops_out = 0;
         max_frames = std::clamp<size_t>(max_frames, 1, kMaxTxSuperWriteFrames);
         std::unique_lock lock(tx_mu);
         if (!data_records.empty()) {
             for (auto& old_rec : data_records) {
-                if (rec_pool.size() < kMaxSlotRecPoolEntries && old_rec.body.capacity() <= 4096) {
+                if (rec_pool.size() < kMaxSlotRecPoolEntries &&
+                    old_rec.body.capacity() <= kMaxSlotRecycledBufBytes) {
                     old_rec.body.clear();
                     rec_pool.push_back(std::move(old_rec));
                 }
@@ -344,6 +361,10 @@ struct SlotStream {
                    (slot == 0 && bgp_data_ready) || ip_queue_packets > 0;
         };
         if (!has_work()) {
+            atomic_sojourn_ns.store(0, std::memory_order_relaxed);
+            codel_above_since_ns = 0;
+            codel_dropping = false;
+            codel_count = 0;
             writer_waiting = true;
             tx_cv.wait(lock, has_work);
             writer_waiting = false;
@@ -355,6 +376,11 @@ struct SlotStream {
             return Work::Control;
         }
         if (slot == 0 && bgp_data_ready) return Work::Bgp;
+
+        const int64_t deq_now = enqueue_time_ns();
+        int64_t max_sojourn = 0;
+        size_t aqm_drops = 0;
+        bool aqm_checked = false;
 
         for (size_t f = 0; f < max_frames; ++f) {
             if (!ctrl_queue.empty() || (slot == 0 && bgp_data_ready) || active_buckets.empty()) {
@@ -392,6 +418,16 @@ struct SlotStream {
                 } else {
                     b.active = false;
                 }
+                if (rec.enqueue_ns > 0 && deq_now > rec.enqueue_ns) {
+                    const int64_t soj = deq_now - rec.enqueue_ns;
+                    if (soj > max_sojourn) max_sojourn = soj;
+                    if (!aqm_checked) {
+                        aqm_checked = true;
+                        if (maybe_codel_drop_locked(deq_now, soj)) {
+                            ++aqm_drops;
+                        }
+                    }
+                }
                 if (!rec.body.empty()) {
                     batch_bytes += next_need;
                     data_records.push_back(std::move(rec));
@@ -404,8 +440,10 @@ struct SlotStream {
                 break;
             }
         }
+        atomic_sojourn_ns.store(ip_queue_packets > 0 ? max_sojourn : 0, std::memory_order_relaxed);
         atomic_queued_bytes.store(ip_queue_bytes, std::memory_order_relaxed);
         atomic_queued_packets.store(ip_queue_packets, std::memory_order_relaxed);
+        if (aqm_drops_out != nullptr) *aqm_drops_out = aqm_drops;
         return Work::Data;
     }
 
@@ -460,7 +498,7 @@ private:
         while (bufs.size() < target && !rec_pool.empty()) {
             QueuedDataRecord recycled = std::move(rec_pool.back());
             rec_pool.pop_back();
-            if (recycled.body.capacity() > 0 && recycled.body.capacity() <= 4096) {
+            if (recycled.body.capacity() > 0 && recycled.body.capacity() <= kMaxSlotRecycledBufBytes) {
                 recycled.body.clear();
                 bufs.push_back(std::move(recycled.body));
             }
@@ -514,7 +552,7 @@ private:
 
     void recycle_recorded_locked(QueuedDataRecord&& rec) noexcept {
         if (rec_pool.size() < kMaxSlotRecPoolEntries && rec.body.capacity() > 0 &&
-            rec.body.capacity() <= 4096) {
+            rec.body.capacity() <= kMaxSlotRecycledBufBytes) {
             rec.body.clear();
             rec_pool.push_back(std::move(rec));
         }
@@ -547,10 +585,55 @@ private:
         b.bytes -= victim.body.size();
         --ip_queue_packets;
         ip_queue_bytes -= victim.body.size();
-        if (rec_pool.size() < kMaxSlotRecPoolEntries && victim.body.capacity() <= 4096) {
+        if (rec_pool.size() < kMaxSlotRecPoolEntries &&
+            victim.body.capacity() <= kMaxSlotRecycledBufBytes) {
             victim.body.clear();
             rec_pool.push_back(std::move(victim));
         }
+    }
+
+    static uint32_t integer_sqrt(uint32_t n) noexcept {
+        if (n <= 1) return 1;
+        uint32_t x = n;
+        uint32_t y = (x + 1) >> 1;
+        while (y < x) {
+            x = y;
+            y = (x + n / x) >> 1;
+        }
+        return x > 0 ? x : 1;
+    }
+
+    // CoDel-style standing-queue guard: when slot queue stays >= 512 KiB with sojourn
+    // >= 60 ms continuously for >= 100 ms, tail-drop 1 packet from the longest SFQ bucket
+    // to cap standing bufferbloat without disrupting short-RTT bursts.
+    bool maybe_codel_drop_locked(int64_t now, int64_t sojourn_ns) noexcept {
+        if (ip_queue_bytes < kSlotAqmMinQueueBytes || sojourn_ns < kSlotAqmTargetSojournNs) {
+            codel_above_since_ns = 0;
+            codel_dropping = false;
+            codel_count = 0;
+            return false;
+        }
+        if (codel_above_since_ns == 0) {
+            codel_above_since_ns = now;
+            return false;
+        }
+        if (!codel_dropping) {
+            if (now - codel_above_since_ns < kSlotAqmIntervalNs) {
+                return false;
+            }
+            codel_dropping = true;
+            codel_count = 1;
+        } else if (now < codel_next_drop_ns) {
+            return false;
+        } else {
+            ++codel_count;
+        }
+
+        const int victim = find_longest_bucket_locked();
+        if (victim < 0) return false;
+        pop_bucket_tail_drop_locked(static_cast<uint8_t>(victim));
+        codel_next_drop_ns = now + (kSlotAqmIntervalNs / static_cast<int64_t>(integer_sqrt(codel_count)));
+        return true;
     }
 
     static int64_t enqueue_time_ns() noexcept {
@@ -570,6 +653,10 @@ private:
     size_t ip_queue_packets{0};
     size_t ip_queue_bytes{0};
     uint32_t enqueue_seq{0};
+    int64_t codel_above_since_ns{0};
+    int64_t codel_next_drop_ns{0};
+    uint32_t codel_count{0};
+    bool codel_dropping{false};
     bool bgp_data_ready{false};
     bool writer_waiting{false};
 };

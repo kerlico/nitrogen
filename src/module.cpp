@@ -87,16 +87,16 @@ bool parse_reliability_json_object(const std::string& link_name,
     }
     if (jr.contains("windowMs")) {
         uint64_t wm = 0;
-        if (!read_strict_u64_json(jr["windowMs"], wm) || wm < 1 || wm > 50) {
-            error = prefix + "reliability windowMs must be in 1..50";
+        if (!read_strict_u64_json(jr["windowMs"], wm) || wm < 1 || wm > 200) {
+            error = prefix + "reliability windowMs must be in 1..200";
             return false;
         }
         rcfg.window_ms = static_cast<uint32_t>(wm);
     }
     if (jr.contains("flushMs")) {
         uint64_t fm = 0;
-        if (!read_strict_u64_json(jr["flushMs"], fm) || fm < 1 || fm > 25) {
-            error = prefix + "reliability flushMs must be in 1..25";
+        if (!read_strict_u64_json(jr["flushMs"], fm) || fm < 1 || fm > 50) {
+            error = prefix + "reliability flushMs must be in 1..50";
             return false;
         }
         rcfg.flush_ms = static_cast<uint32_t>(fm);
@@ -379,8 +379,8 @@ bool link_reliability(const LinkSpec& spec, const std::string& prefix,
             error = prefix + "reliability cannot enable mode 'off'";
             return false;
         }
-        if (rel_cfg.window_ms < 1 || rel_cfg.window_ms > 50 ||
-            rel_cfg.flush_ms < 1 || rel_cfg.flush_ms > 25 ||
+        if (rel_cfg.window_ms < 1 || rel_cfg.window_ms > 200 ||
+            rel_cfg.flush_ms < 1 || rel_cfg.flush_ms > 50 ||
             rel_cfg.flush_ms > rel_cfg.window_ms ||
             rel_cfg.jitter_buffer_ms > 20 ||
             rel_cfg.jitter_buffer_ms > rel_cfg.window_ms ||

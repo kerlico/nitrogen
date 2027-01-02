@@ -65,14 +65,14 @@ flowchart TB
 | `src/module.cpp` | `kerlico::modules::nitrogen()` 注册 `validate_link` 和 `make_link`。模块先检查链路、承载层和可靠传输的 JSON 配置，再打开密钥文件。 |
 | `src/carrier_config.cpp/.hpp` | 加载 `0600` 密钥文件、解码密钥并派生 `K_root` 和链路专用的 `LowEntropyTable` |
 | `src/candidate_registry.hpp` | `CandidateRegistry` 以弱引用跟踪候选流，超时为 `10 s`。监听器接纳连接时即由 `CandidateGuard` 持有名额，再将其移交工作线程。启动失败、建连失败或移交槽位时均归还名额。链路在 `mu_` 保护下收集超时的流，解锁后中止其 I/O。 |
-| `src/slot_stream.hpp` | 每个 `SlotStream` 独占其承载连接和发送队列。写线程在 I/O 前释放 `tx_mu`。替换连接时，只有当前控制槽位能推进链路的 BGP 发送偏移。 |
+| `src/slot_stream.hpp` | 每个 `SlotStream` 独占其承载连接、支持 `9,216 B` 复用的 SFQ 发送队列以及 CoDel 常驻队列 AQM（`250 ms` 驻留 / `300 ms` 周期 / `1.5 MiB` 下限）。写线程在 I/O 前释放 `tx_mu`。替换连接时，只有当前控制槽位能推进链路的 BGP 发送偏移。 |
 | `src/tcp_stream.cpp/.hpp` | 直连 TCP 套接字、监听设置、连接取消、映射型 IPv4 地址规范化和 `allowFrom` 检查 |
 | `src/packet.hpp` | 会话记录和恢复记录共用的大端序字段读写、IP 报文长度精确检查 |
 | `src/flow.cpp/.hpp` | 识别分片的流签名和用于数据槽位选择的定长 `BoundedFlowCache` |
 | `src/low_entropy.hpp/.cpp` | `LowEntropyTable::from_psk` 使用确定性的 `HKDF-SHA256` 和无偏 ChaCha20 抽样，为每条链路从 `190` 个候选字节中选取 `94` 个可打印或空白 ASCII 字节及 `34` 个低汉明重量的二进制成帧字节，构成 128 符号字母表（`mean popcount ~ 3.29`，`73.44%` 可打印或空白）。每个会话使用 ChaCha20 Fisher-Yates 置换和 512 项原始字节位置表。64 位 SWAR、x86_64 AVX2 和 ARM64 NEON 的 `vqtbl4q_u8` / `vbslq_u8` 路径提供逐位一致的 `15-to-17` 编解码 |
 | `src/carrier.hpp/.cpp` | 处理过滤过的 12 字节可打印 ASCII 前导和每条连接独立的握手编解码。1-RTT 临时 X25519 前向保密握手（`M1 -> M2`）带 `36..99` B 已认证的可打印 ASCII 后缀（可选 `\r\n` 结尾）和初始 TCP 分段写入。还负责三期各 `4,096` 项的单调时钟 `nonce_i` 防重放缓存、随机时限内静默读取探测、ChaCha20 的 24 位报头掩码流、`16,436` B 多记录批量 AEAD（`AES-256-GCM` / `ChaCha20-Poly1305`），并在接收失败后持续拒收 |
 | `src/session.hpp/.cpp` | `NitrogenPeerLink` 和 `BgpByteChannel` 执行 TCP 与 P2P 的 `allowFrom` 访问控制（支持双栈 `::ffff:a.b.c.d` 匹配），限制每个 IP 的待处理握手数，管理槽位接入与切换、按额度控制的 `64 KiB` / `256 KiB` BGP 环、最多 `32` 条记录的合并发送、按拥塞程度和承载路径调度、队列迁移、缓冲积压时的存活检测及密钥使用上限 |
-| `src/reliability.hpp/.cpp` | 按高低半字节拆分的 SIMD（x86_64 AVX2/SSSE3 与 ARM64 NEON）`GF(2^8)` Cauchy Reed-Solomon 编解码、立即发送系统码原始分片的 `ReliabilitySender`（`adaptive` / `fec` / `duplicate`）、逐位滑动的 `65,536` 位去重位图与 `2^62` / `+65,536` 序号限制，以及按 `windowMs`（默认 `5 ms`）限制等待时间的 `ReliabilityReceiver` |
+| `src/reliability.hpp/.cpp` | 按高低半字节拆分的 SIMD（x86_64 AVX2/SSSE3 与 ARM64 NEON）`GF(2^8)` Cauchy Reed-Solomon 编解码、立即发送系统码原始分片的 `ReliabilitySender`（`adaptive` / `fec` / `duplicate`）、逐位滑动的 `65,536` 位去重位图与 `2^62` / `+65,536` 序号限制、`8,192` 槽重排环、`O(1)` `1,024` 组 FEC 环，以及按 `windowMs`（`1..200 ms`，默认 `5 ms`）限制等待时间的 `ReliabilityReceiver` |
 
 监听器先分配工作线程的链表节点，再创建线程。分配或启动失败时，监听器归还名额并关闭候选流。若槽位已经发布，启动失败会按 I/O 失败流程回收该槽位。等待工作线程退出时不持有 `workers_mu_`。
 
@@ -222,8 +222,8 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 |---|---|---|---|
 | `enabled` | 布尔值 | 提供对象时为 `true` | 省略对象即关闭恢复。`mode: "off"` 不能与 `enabled: true` 并用 |
 | `mode` | 字符串 | `"adaptive"` | `"adaptive"`、`"fec"`、`"duplicate"` 或 `"off"` |
-| `windowMs` | 整数 | `5` | 接收和重排窗口为 `1..50` ms |
-| `flushMs` | 整数 | `min(2, windowMs)` | 发送未满组的校验分片前最多等待 `1..25` ms，不能超过 `windowMs` |
+| `windowMs` | 整数 | `5` | 接收和重排窗口为 `1..200` ms |
+| `flushMs` | 整数 | `min(2, windowMs)` | 发送未满组的校验分片前最多等待 `1..50` ms，不能超过 `windowMs` |
 | `jitterBufferMs` | 整数 | `0` | 交付延迟为 `0..20` ms，不能超过 `windowMs` |
 | `dataShards` | 整数 | `4` | `2..16` 个数据分片 |
 | `parityShards` | 整数 | `1` | `1..4` 个校验分片 |
@@ -252,7 +252,7 @@ SDK 将 `links.<name>` 传给 `nitrogen`。将 `protocol` 设为 `"nitrogen"`。
 | `nitrogen_carrier_and_session` | 部分写入返回 `Again` 后不重复发送、`rx_failed_` 持续生效、双栈 `allowFrom` 对 `::ffff:` 和 `::/0` 的匹配，以及建连期间或刚建连时立即拒绝连接 |
 | `nitrogen_carrier_and_session` | `slot = 0` 无中断重连时 `256 KiB` BGP 接收环饱和、`0600` 文件权限、密钥脱敏和文件描述符数量守恒 |
 | `nitrogen_link_e2e` | 单流 `pskFile` 链路（`streams: 0`）、多流混合 `X25519 + pskFile` 链路（`streams: 2`）、3 台服务器经上游辅助的 NAT1/IPv6 P2P 打洞建立横向 BGP 邻接（`p2pAssist` 和 `links.<name>.p2p`）、P2P 监听端执行 `allowFrom`，以及对称 `"both"` 碰撞消解、反向自愈、入站 `allowFrom` 和无损软换钥 |
-| `nitrogen_reliability` | `GF(2^8)` 半字节拆分 SIMD 与多项式参考实现对照、变长 Cauchy RS 矩阵恢复 4 个擦除分片、双槽位 `450 ms` TCP 冻结故障注入（丢包率 `0%`，恢复时间 `< 5 ms`）、`5 ms` 缺口超时和 `jitterBufferMs` 截止时间刷新、`seen_bitmap_` 在非 64 位对齐的 `+65,500..65,535` 处回绕、拒绝 `UINT64_MAX` 和超大 `seq` 拒绝服务输入、自适应 `1+1` PRP 与 Cauchy FEC、多落地 `stripeLandings` 和 `slot = 0` 无中断故障切换 |
+| `nitrogen_reliability` | `GF(2^8)` 半字节拆分 SIMD 与多项式参考实现对照、变长 Cauchy RS 矩阵恢复 4 个擦除分片、双槽位 `450 ms` TCP 冻结故障注入（丢包率 `0%`，恢复时间 `< 5 ms`）、`5 ms` 缺口超时和 `jitterBufferMs` 截止时间刷新、`seen_bitmap_` 在非 64 位对齐的 `+65,500..65,535` 处回绕、拒绝 `UINT64_MAX` 和超大 `seq` 拒绝服务输入、自适应 `1+1` PRP 与 Cauchy FEC、多落地 `stripeLandings` 和 `slot = 0` 无中断故障切换，以及 Jumbo MTU（`4000 B`）FEC、扩展 `windowMs`/`flushMs` 与 `1,024` 组 `O(1)` 环回绕 |
 
 ## 10. 性能
 
