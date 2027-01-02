@@ -4,7 +4,7 @@
 
 ## 1. Scope
 
-[Kerlico](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md) registers `kerlico/nitrogen` under `links.<name>` with `"protocol": "nitrogen"`. Each authenticated TCP link carries IPv4/IPv6 transit packets and an in-band MP-BGP byte stream over direct TCP, an existing landing or upstream-assisted P2P.
+[Kerlico](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md) registers `kerlico/nitrogen` under `links.<name>` with `"protocol": "nitrogen"`. Each authenticated TCP link carries IPv4/IPv6 transit packets and an in-band MP-BGP byte stream over direct TCP, an existing landing or upstream-assisted P2P. In mixed-transport overlays, Nitrogen serves as the real-TCP backup transport for paths with severe UDP/Fake-TCP reordering, strict TCP-only middleboxes, or low-entropy DPI links, while `kerlico/wireguard` (`transport: "faketcp"` or `"udp"`) serves as the default datagram transport.
 
 Peers authenticate with pinned static X25519 keys (`privateKeyFile` and `peerPublicKey`), a 32-byte preshared secret (`pskFile`) or both. Each connection uses fresh ephemeral X25519 keys for forward secrecy. The carrier batches records into roughly `16 KiB` frames with `AES-256-GCM` (default) or `ChaCha20-Poly1305`. By default `lowEntropy` also enables `15-to-17` encoding, printable preambles and suffixes, and segmented handshake writes.
 

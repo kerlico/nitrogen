@@ -4,6 +4,8 @@
 
 The `nitrogen` protocol connects [Kerlico](https://github.com/kerlico/kerlico) routers under `links.<name>`. It carries IPv4/IPv6 packets and an in-band MP-BGP byte stream over direct TCP, an existing landing or upstream-assisted P2P hole punching. It provides neither a proxy inbound nor a landing dialer.
 
+> **When to use Nitrogen vs WireGuard Fake-TCP:** For standard overlay links, prefer `wireguard` (`transport: "faketcp"` or `"udp"`), which avoids TCP-over-TCP congestion interaction. Retain `nitrogen` as the backup real-TCP transport for paths with severe UDP/Fake-TCP reordering, strict TCP-only middleboxes, or low-entropy DPI links; intermediate routers bridging WireGuard and Nitrogen hops can enable `bgp.transitTcpPep` with `onlyOnTransportMismatch: true`.
+
 - Each TCP stream uses a 1-RTT ephemeral X25519 handshake with forward secrecy. Authenticate with a 32-byte preshared key, pinned static X25519 keys or both.
 - The default `15-to-17` low-entropy codec wraps authenticated batches of up to `32` records (`16,436 B` of plaintext). The cipher is `AES-256-GCM` by default or `ChaCha20-Poly1305`.
 - A control stream and up to `16` data streams share one session. Optional `reliability` combines Cauchy Reed-Solomon recovery and packet duplication with a default `5 ms` receive window.
