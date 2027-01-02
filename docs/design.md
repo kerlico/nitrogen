@@ -65,14 +65,14 @@ flowchart TB
 | `src/module.cpp` | `kerlico::modules::nitrogen()` registers `validate_link` and `make_link`. The module checks link, carrier and reliability JSON before opening any secret files. |
 | `src/carrier_config.cpp/.hpp` | Loads `0600` key files, decodes keys and derives `K_root` and the link-specific `LowEntropyTable` |
 | `src/candidate_registry.hpp` | `CandidateRegistry` tracks the `10 s` deadline with weak stream references. `CandidateGuard` owns the listener reservation from admission through worker startup and releases it on failure or slot handoff. The link collects expired streams under `mu_` and aborts them after unlocking. |
-| `src/slot_stream.hpp` | Each `SlotStream` owns its carrier and transmit queues. The writer releases `tx_mu` before I/O. On replacement, only the current control slot can advance the link’s BGP cursor. |
+| `src/slot_stream.hpp` | Each `SlotStream` owns its carrier, `9,216 B`-recycled SFQ transmit queues, and CoDel standing-queue AQM (`250 ms` sojourn / `300 ms` interval / `1.5 MiB` floor). The writer releases `tx_mu` before I/O. On replacement, only the current control slot can advance the link’s BGP cursor. |
 | `src/tcp_stream.cpp/.hpp` | Direct TCP sockets, listener setup, connection cancellation, mapped IPv4 normalization and `allowFrom` checks |
 | `src/packet.hpp` | Shared big-endian field access and exact IP length checks for session and recovery records |
 | `src/flow.cpp/.hpp` | Fragment-aware flow signatures and the bounded `BoundedFlowCache` for data slot selection |
 | `src/low_entropy.hpp/.cpp` | `LowEntropyTable::from_psk` deterministic `HKDF-SHA256` + unbiased ChaCha20 selection of a per-link 128-symbol low-Hamming-weight / printable-ASCII alphabet (`94` printable/whitespace ASCII + `34` low-weight binary framing bytes across `190` candidates, `mean popcount ~ 3.29`, `73.44%` printable/whitespace), per-session ChaCha20 Fisher-Yates permutation + 512-slot raw-lane schedule, and bit-exact 64-bit SWAR, x86_64 AVX2, and ARM64 NEON `vqtbl4q_u8` / `vbslq_u8` `15-to-17` codec |
 | `src/carrier.hpp/.cpp` | Sanitized 12-byte printable-ASCII preamble + per-connection handshake codec, 1-RTT ephemeral-X25519 PFS handshake (`M1 -> M2`) with authenticated `36..99` B full-printable-ASCII suffixes (optional `\r\n` trailer) and initial TCP write segmentation, three-epoch `4,096`-slot monotonic `nonce_i` replay cache, unified randomized zero-response probe drain, ChaCha20 24-bit header mask stream, `16,436` B multi-record batch AEAD (`AES-256-GCM` / `ChaCha20-Poly1305`), sticky fail-closed RX state |
 | `src/session.hpp/.cpp` | `NitrogenPeerLink`, `BgpByteChannel`, TCP and P2P `allowFrom` ACL enforcement (with dual-stack `::ffff:a.b.c.d` matching), per-IP pending handshake caps, slot admission/cutover, `64 KiB` / `256 KiB` credit-tracked BGP rings, `32`-record TX coalescing, congestion-aware carrier-diverse scheduler, queue rescue, and bufferbloat-safe liveness and key-budget maintenance |
-| `src/reliability.hpp/.cpp` | Split-nibble SIMD (x86_64 AVX2/SSSE3 and ARM64 NEON) `GF(2^8)` Cauchy Reed-Solomon codec, zero-hold systematic `ReliabilitySender` (`adaptive` / `fec` / `duplicate`), `65,536`-bit per-step sliding bitmap deduplicator with `2^62` / `+65,536` sequence jump bounds, and bounded `windowMs` (`5 ms`) `ReliabilityReceiver` |
+| `src/reliability.hpp/.cpp` | Split-nibble SIMD (x86_64 AVX2/SSSE3 and ARM64 NEON) `GF(2^8)` Cauchy Reed-Solomon codec, zero-hold systematic `ReliabilitySender` (`adaptive` / `fec` / `duplicate`), `65,536`-bit per-step sliding bitmap deduplicator with `2^62` / `+65,536` sequence jump bounds, `8,192`-slot reorder ring, `O(1)` `1,024`-group FEC ring, and bounded `windowMs` (`1..200 ms`, default `5 ms`) `ReliabilityReceiver` |
 
 The listener allocates the worker list entry before starting the thread. If allocation or thread creation fails, the listener releases the reservation and closes the candidate. A failed launch for a published slot retires that slot through the I/O failure path. Workers join outside `workers_mu_`.
 
@@ -222,8 +222,8 @@ The optional `reliability` object has these fields.
 |---|---|---|---|
 | `enabled` | boolean | `true` when present | Omit the object to disable recovery. `mode: "off"` excludes `enabled: true`. |
 | `mode` | string | `"adaptive"` | `"adaptive"`, `"fec"`, `"duplicate"` or `"off"` |
-| `windowMs` | integer | `5` | `1..50` ms receive and reorder window |
-| `flushMs` | integer | `min(2, windowMs)` | `1..25` ms before flushing partial parity, at most `windowMs` |
+| `windowMs` | integer | `5` | `1..200` ms receive and reorder window |
+| `flushMs` | integer | `min(2, windowMs)` | `1..50` ms before flushing partial parity, at most `windowMs` |
 | `jitterBufferMs` | integer | `0` | `0..20` ms playout delay, at most `windowMs` |
 | `dataShards` | integer | `4` | `2..16` data shards |
 | `parityShards` | integer | `1` | `1..4` parity shards |
@@ -252,7 +252,7 @@ Every TCP stream performs a fresh ephemeral X25519 exchange (`ee`) mixed into `H
 | `nitrogen_carrier_and_session` | No duplicate bytes after partial writes with `Again`, persistent `rx_failed_`, dual-stack `allowFrom` checks for `::ffff:` and `::/0`, and immediate rejection during or after connection establishment |
 | `nitrogen_carrier_and_session` | Saturation of the `256 KiB` BGP receive ring during seamless `slot = 0` reattachment, `0600` file permissions, secret redaction and file descriptor counts |
 | `nitrogen_link_e2e` | End-to-end single-stream `pskFile` link (`streams: 0`), multi-stream hybrid `X25519 + pskFile` link (`streams: 2`), 3-server upstream-assisted NAT1/IPv6 P2P hole-punched lateral BGP peering (`p2pAssist` + `links.<name>.p2p`), P2P listener `allowFrom` enforcement, and symmetric `"both"` collision resolution, reverse recovery, inbound `allowFrom`, and hitless soft rekey |
-| `nitrogen_reliability` | `GF(2^8)` split-nibble SIMD vs polynomial reference, variable-length 4-erasure Cauchy RS matrix recovery, dual-slot `450 ms` TCP freeze fault injection with `0%` loss and `< 5 ms` recovery, bounded `5 ms` gap expiry and `jitterBufferMs` deadline refresh, `seen_bitmap_` non-64-aligned `+65,500..65,535` wrap and `UINT64_MAX` / huge-`seq` DoS rejection, adaptive `1+1` PRP + Cauchy FEC, and multi-landing `stripeLandings` + hitless `slot = 0` failover |
+| `nitrogen_reliability` | `GF(2^8)` split-nibble SIMD vs polynomial reference, variable-length 4-erasure Cauchy RS matrix recovery, dual-slot `450 ms` TCP freeze fault injection with `0%` loss and `< 5 ms` recovery, bounded `5 ms` gap expiry and `jitterBufferMs` deadline refresh, `seen_bitmap_` non-64-aligned `+65,500..65,535` wrap and `UINT64_MAX` / huge-`seq` DoS rejection, adaptive `1+1` PRP + Cauchy FEC, multi-landing `stripeLandings` + hitless `slot = 0` failover, and Jumbo MTU (`4000 B`) FEC with extended `windowMs`/`flushMs` and `1,024`-group `O(1)` ring wrap |
 
 ## 10. Performance
 

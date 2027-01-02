@@ -1295,6 +1295,82 @@ void test_flow_signature_bounds_and_bounded_flow_cache() {
     assert(s0_reassigned >= 1 && s0_reassigned <= 4 && s0_reassigned != s0_first);
 }
 
+void test_jumbo_mtu_long_window_and_o1_fec_ring_wrap() {
+    // 9a. Validate extended long-distance reliability config bounds (`windowMs=200`, `flushMs=50`).
+    LinkReliabilityConfig parsed{};
+    std::string err;
+    assert(parse_reliability_json_object(
+        "long-wan",
+        nlohmann::json::parse(
+            R"({"enabled":true,"mode":"adaptive","windowMs":200,"flushMs":50,"dataShards":6,"parityShards":2,"smallPacketBytes":256})"),
+        parsed, err));
+    assert(parsed.window_ms == 200 && parsed.flush_ms == 50);
+    assert(parsed.data_shards == 6 && parsed.parity_shards == 2);
+    assert(!parse_reliability_json_object(
+        "bad-win", nlohmann::json::parse(R"({"enabled":true,"windowMs":201})"), parsed, err));
+    assert(!parse_reliability_json_object(
+        "bad-flush", nlohmann::json::parse(R"({"enabled":true,"windowMs":100,"flushMs":51})"),
+        parsed, err));
+
+    // 9b. Jumbo MTU (`4000 B`) Cauchy RS recovery + >1024-group O(1) FEC ring wrap.
+    LinkReliabilityConfig cfg{};
+    cfg.enabled = true;
+    cfg.mode = LinkReliabilityMode::Fec;
+    cfg.window_ms = 200;
+    cfg.flush_ms = 50;
+    cfg.data_shards = 6;
+    cfg.parity_shards = 2;
+
+    std::mutex mu;
+    std::vector<uint32_t> delivered;
+    ReliabilityReceiver rx(cfg, [&](std::span<const uint8_t> pkt) {
+        assert(pkt.size() == 3928);
+        std::vector<uint8_t> copy(pkt.begin(), pkt.end());
+        std::lock_guard<std::mutex> lk(mu);
+        delivered.push_back(extract_seq_tag(copy));
+    });
+    rx.start();
+    rx.reset_session(/*negotiated_mtu=*/4000);
+
+    ReliabilitySender tx(cfg, [&](uint8_t kind, std::span<const uint8_t> body, uint32_t,
+                                  uint8_t stripe_ord, bool) -> bool {
+        // Drop shard 1 of every 8th FEC group to force continuous Jumbo MTU recovery across wrap.
+        if (kind == kRecordRelData && stripe_ord == 1 && body.size() >= 12) {
+            const uint32_t gid = read_be32(body.data() + 8);
+            if ((gid % 8u) == 0u) {
+                return true;
+            }
+        }
+        return (kind == kRecordRelData) ? rx.on_rel_data(body, 4000)
+                                        : rx.on_rel_parity(body, 4000);
+    });
+    tx.start();
+    tx.reset_session();
+
+    // Emit 1100 FEC groups * 6 packets = 6600 Jumbo packets (> kFecGroupRingSize=1024 groups).
+    constexpr uint32_t kTotalPkts = 1100 * 6;
+    for (uint32_t i = 0; i < kTotalPkts; ++i) {
+        auto pkt = make_ipv4_packet(i, 3900);
+        assert(tx.send_packet(pkt, /*flow_hash=*/1u));
+    }
+    tx.flush_open_block();
+
+    assert(wait_until([&] {
+        std::lock_guard<std::mutex> lk(mu);
+        return delivered.size() == kTotalPkts;
+    }));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(delivered.size() == kTotalPkts);
+        for (uint32_t i = 0; i < kTotalPkts; ++i) {
+            assert(delivered[i] == i);
+        }
+    }
+    assert(rx.stats().fec_recovered > 100);
+    tx.stop();
+    rx.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1319,8 +1395,11 @@ int main() {
     std::printf("[7/8] Pre-stage FEC validation, stale-unfreeze ring safety, jitter head-close & reset fence...\n");
     test_fec_validation_stale_unfreeze_jitter_head_close_and_reset_fence();
 
-    std::printf("[8/8] IPv4/IPv6 flow signature bounds & BoundedFlowCache sentinel/mask invariants...\n");
+    std::printf("[8/9] IPv4/IPv6 flow signature bounds & BoundedFlowCache sentinel/mask invariants...\n");
     test_flow_signature_bounds_and_bounded_flow_cache();
+
+    std::printf("[9/9] Jumbo MTU (4000 B) FEC, extended windowMs/flushMs & O(1) 1024-group ring wrap...\n");
+    test_jumbo_mtu_long_window_and_o1_fec_ring_wrap();
 
     std::printf("ALL NITROGEN 5MS HITLESS RELIABILITY TESTS PASSED.\n");
     return 0;

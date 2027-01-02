@@ -231,8 +231,8 @@ public:
 private:
     static constexpr size_t kDedupWindowBits = 65536;
     static constexpr size_t kDedupWords = kDedupWindowBits / 64;  // 1024 words = 8 KiB
-    static constexpr size_t kReorderRingSlots = 2048;
-    static constexpr size_t kFecGroupRingSize = 256;
+    static constexpr size_t kReorderRingSlots = 8192;
+    static constexpr size_t kFecGroupRingSize = 1024;
     static constexpr uint64_t kMaxStaleFecGroupCreateDelta = kFecGroupRingSize;
 
     struct ReorderSlot {
@@ -290,6 +290,7 @@ private:
     uint16_t negotiated_mtu_{1360};
 
     uint64_t rx_base_seq_{0};
+    uint64_t max_buffered_seq_{0};
     size_t buffered_count_{0};
     int64_t gap_opened_ns_{0};
     std::array<uint64_t, kDedupWords> seen_bitmap_{};

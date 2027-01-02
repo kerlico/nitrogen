@@ -554,7 +554,7 @@ bool ReliabilitySender::emit_fenced(uint64_t expected_gen,
 
 void ReliabilitySender::emit_parity_batch(const PendingParityBatch& batch) {
     if (batch.actual_k == 0 || batch.group_id == 0 || !emit_fn_) return;
-    std::vector<uint8_t> frame;
+    thread_local std::vector<uint8_t> frame;
     for (uint8_t j = 0; j < batch.parity_m; ++j) {
         if (stopped_.load(std::memory_order_acquire) ||
             reset_gen_.load(std::memory_order_acquire) != batch.reset_gen) {
@@ -607,7 +607,8 @@ bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet,
             send_gen = reset_gen_.load(std::memory_order_relaxed);
         }
 
-        std::vector<uint8_t> frame(kRelHeaderBytes + ip_packet.size());
+        thread_local std::vector<uint8_t> frame;
+        frame.resize(kRelHeaderBytes + ip_packet.size());
         write_be64(frame.data(), seq);
         write_be32(frame.data() + 8, 0);  // fec_group = 0 (standalone / 1+1 duplicate)
         frame[12] = 0;
@@ -699,7 +700,8 @@ bool ReliabilitySender::send_packet(std::span<const uint8_t> ip_packet,
         cv_.notify_one();
     }
 
-    std::vector<uint8_t> data_frame(kRelHeaderBytes + ip_packet.size());
+    thread_local std::vector<uint8_t> data_frame;
+    data_frame.resize(kRelHeaderBytes + ip_packet.size());
     write_be64(data_frame.data(), seq);
     write_be32(data_frame.data() + 8, group_id);
     data_frame[12] = shard_idx;
@@ -835,6 +837,7 @@ void ReliabilityReceiver::reset_session(uint16_t negotiated_mtu, uint64_t epoch)
     reset_gen_.fetch_add(1, std::memory_order_acq_rel);
     negotiated_mtu_ = (negotiated_mtu == 0) ? 1360 : negotiated_mtu;
     rx_base_seq_ = 0;
+    max_buffered_seq_ = 0;
     buffered_count_ = 0;
     gap_opened_ns_ = 0;
     seen_bitmap_.fill(0);
@@ -897,14 +900,19 @@ void ReliabilityReceiver::advance_base_seq_to_locked(uint64_t new_base, int64_t 
     // Recompute `gap_opened_ns_` if out-of-order packets remain buffered ahead of `rx_base_seq_`.
     if (buffered_count_ == 0) {
         gap_opened_ns_ = 0;
+        max_buffered_seq_ = rx_base_seq_;
     } else {
         const ReorderSlot& head =
             reorder_ring_[static_cast<size_t>(rx_base_seq_ & (kReorderRingSlots - 1))];
         if (!head.occupied || head.seq != rx_base_seq_) {
-            // Find earliest arrival among currently buffered out-of-order packets.
+            // Find earliest arrival among currently buffered out-of-order packets
+            // scanning strictly within `[rx_base_seq_ + 1, max_buffered_seq_]`.
             int64_t earliest = now;
-            for (const auto& s : reorder_ring_) {
-                if (s.occupied && s.seq > rx_base_seq_) {
+            const uint64_t scan_end =
+                std::min<uint64_t>(max_buffered_seq_, rx_base_seq_ + kReorderRingSlots - 1);
+            for (uint64_t sq = rx_base_seq_ + 1; sq <= scan_end; ++sq) {
+                const auto& s = reorder_ring_[static_cast<size_t>(sq & (kReorderRingSlots - 1))];
+                if (s.occupied && s.seq == sq) {
                     earliest = std::min(earliest, s.arrival_ns);
                 }
             }
@@ -950,14 +958,19 @@ void ReliabilityReceiver::drain_ready_locked(int64_t now, bool force_expired) {
         }
 
         uint64_t next_present = UINT64_MAX;
-        for (const auto& s : reorder_ring_) {
-            if (s.occupied && s.seq > rx_base_seq_ && s.seq < next_present) {
-                next_present = s.seq;
+        const uint64_t scan_end =
+            std::min<uint64_t>(max_buffered_seq_, rx_base_seq_ + kReorderRingSlots - 1);
+        for (uint64_t sq = rx_base_seq_ + 1; sq <= scan_end; ++sq) {
+            const auto& s = reorder_ring_[static_cast<size_t>(sq & (kReorderRingSlots - 1))];
+            if (s.occupied && s.seq == sq) {
+                next_present = sq;
+                break;
             }
         }
         if (next_present == UINT64_MAX) {
             buffered_count_ = 0;
             gap_opened_ns_ = 0;
+            max_buffered_seq_ = rx_base_seq_;
             return;
         }
 
@@ -1026,6 +1039,9 @@ bool ReliabilityReceiver::stage_verified_packet_locked(uint64_t seq,
     slot.seq = seq;
     slot.arrival_ns = now;
     slot.packet.assign(pkt.begin(), pkt.end());
+    if (seq > max_buffered_seq_) {
+        max_buffered_seq_ = seq;
+    }
 
     if (seq == rx_base_seq_) {
         gap_opened_ns_ = 0;
@@ -1044,22 +1060,23 @@ bool ReliabilityReceiver::stage_verified_packet_locked(uint64_t seq,
 ReliabilityReceiver::RxFecGroup* ReliabilityReceiver::find_fec_group_locked(
     uint32_t group_id) noexcept {
     if (group_id == 0) return nullptr;
-    for (auto& g : fec_groups_) {
-        if (g.group_id == group_id) {
-            return &g;
-        }
-    }
-    return nullptr;
+    RxFecGroup& slot = fec_groups_[static_cast<size_t>(group_id & (kFecGroupRingSize - 1))];
+    return (slot.group_id == group_id) ? &slot : nullptr;
 }
 
 ReliabilityReceiver::RxFecGroup* ReliabilityReceiver::create_fec_group_locked(
     uint32_t group_id,
     uint8_t max_k,
     uint8_t parity_m) {
-    RxFecGroup& victim = fec_groups_[fec_group_cursor_];
-    fec_group_cursor_ = (fec_group_cursor_ + 1) & (kFecGroupRingSize - 1);
-    victim.reset(group_id, max_k, parity_m);
-    return &victim;
+    if (group_id == 0) return nullptr;
+    RxFecGroup& slot = fec_groups_[static_cast<size_t>(group_id & (kFecGroupRingSize - 1))];
+    if (slot.group_id != 0 && !slot.completed &&
+        static_cast<int32_t>(group_id - slot.group_id) < 0) {
+        // Stale delayed packet from an older wrap epoch: do not clobber a newer active group.
+        return nullptr;
+    }
+    slot.reset(group_id, max_k, parity_m);
+    return &slot;
 }
 
 void ReliabilityReceiver::try_recover_fec_group_locked(RxFecGroup& grp,
@@ -1156,6 +1173,7 @@ void ReliabilityReceiver::flush_delivery_queue_outside_lock(std::unique_lock<std
         batch.swap(ready_deliveries_);
         lock.unlock();
         if (deliver_fn_) {
+            PeerLinkTxWave deliver_wave;
             for (const auto& pkt : batch) {
                 if (stopped_.load(std::memory_order_acquire) ||
                     reset_gen_.load(std::memory_order_acquire) != batch_gen) {
